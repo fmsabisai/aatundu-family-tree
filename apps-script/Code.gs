@@ -92,18 +92,26 @@ function upload_(user, req) {
   file.setDescription('Uploaded by ' + user.email + ' on ' + new Date().toISOString());
   return { ok: true, fileId: file.getId(), folder: grantFolder_(user.email) };
 }
-// Everyone with a Google account who adds a photo gets full (editor) access to the family photo folder
-// in Google Drive. Relatives signed in without Google have no Drive account, so they are skipped.
+// Everyone with a Google account who adds a photo can VIEW the family photo folder in Google Drive.
+// Nobody gets edit rights from the app: in Drive an editor could delete or rename anyone's photos.
+// Photos are added, changed and removed only through the app, which checks who may do what
+// (yourself and your children; admins and helpers with "Edit the whole family tree" for everyone).
+// Relatives signed in without Google have no Drive account, so they are skipped.
 function grantFolder_(email) {
   if (!email || email.indexOf('device:') === 0 || email.indexOf('@') < 0) return null;
-  const url = 'https://drive.google.com/drive/folders/' + FOLDER_ID, cache = CacheService.getScriptCache(), key = 'ed:' + email;
+  email = email.toLowerCase();
+  const url = 'https://drive.google.com/drive/folders/' + FOLDER_ID, cache = CacheService.getScriptCache(), key = 'vw:' + email;
   if (cache.get(key)) return { url: url, added: false };
   try {
-    const f = folder_(), already = f.getEditors().some(function (u) { return u.getEmail().toLowerCase() === email; })
-      || f.getOwner().getEmail().toLowerCase() === email;
-    if (!already) f.addEditor(email);
+    const f = folder_(), has = function (list) { return list.some(function (u) { return u.getEmail().toLowerCase() === email; }); };
+    if (f.isShareableByEditors()) f.setShareableByEditors(false);           // only the owner may share the folder
+    if (f.getOwner().getEmail().toLowerCase() === email) return { url: url, added: false };
+    let added = false;
+    // Editors who are not app admins are turned into viewers (an admin may still be given edit rights by hand).
+    if (has(f.getEditors()) && admins_().indexOf(email) < 0) { f.removeEditor(email); f.addViewer(email); added = true; }
+    else if (!has(f.getEditors()) && !has(f.getViewers())) { f.addViewer(email); added = true; }
     cache.put(key, '1', 21600);
-    return { url: url, added: !already };
+    return { url: url, added: added };
   } catch (e) { return null; }
 }
 function get_(user, req) {

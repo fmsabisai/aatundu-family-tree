@@ -910,7 +910,7 @@ async function uploadPhoto(id, file) {
     const up = await photoApi({ action: 'upload', personId: id, personName: P(id).name, data: full.split(',')[1] });
     await setDoc(doc(db, 'thumbs', id), { img: thumb, updatedAt: serverTimestamp(), updatedBy: S.user.uid });
     S.fullPhotos.set(id, full);
-    toast(up?.folder?.added ? `Photo saved for ${P(id).name}. You now have full access to the family photo folder in your Google Drive (Shared with me)` : `Photo saved for ${P(id).name}`); logAct('photo.upload', id); burst(id); refreshPanel();
+    toast(up?.folder?.added ? `Photo saved for ${P(id).name}. You can now view the family photo folder in your Google Drive (Shared with me)` : `Photo saved for ${P(id).name}`); logAct('photo.upload', id); burst(id); refreshPanel();
   } catch (e) { console.error(e); toast(friendlyError(e), true); }
 }
 function removePhoto(id) {
