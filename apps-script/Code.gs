@@ -90,7 +90,21 @@ function upload_(user, req) {
   find_(pid).forEach(function (f) { f.setTrashed(true); });
   const file = folder_().createFile(Utilities.newBlob(bytes, 'image/jpeg', name + ' - ' + pid + '.jpg'));
   file.setDescription('Uploaded by ' + user.email + ' on ' + new Date().toISOString());
-  return { ok: true, fileId: file.getId() };
+  return { ok: true, fileId: file.getId(), folder: grantFolder_(user.email) };
+}
+// Everyone with a Google account who adds a photo gets full (editor) access to the family photo folder
+// in Google Drive. Relatives signed in without Google have no Drive account, so they are skipped.
+function grantFolder_(email) {
+  if (!email || email.indexOf('device:') === 0 || email.indexOf('@') < 0) return null;
+  const url = 'https://drive.google.com/drive/folders/' + FOLDER_ID, cache = CacheService.getScriptCache(), key = 'ed:' + email;
+  if (cache.get(key)) return { url: url, added: false };
+  try {
+    const f = folder_(), already = f.getEditors().some(function (u) { return u.getEmail().toLowerCase() === email; })
+      || f.getOwner().getEmail().toLowerCase() === email;
+    if (!already) f.addEditor(email);
+    cache.put(key, '1', 21600);
+    return { url: url, added: !already };
+  } catch (e) { return null; }
 }
 function get_(user, req) {
   const a = access_(user);
