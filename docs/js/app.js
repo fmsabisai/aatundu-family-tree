@@ -1,0 +1,2129 @@
+/* Aatundu Family Tree — main app */
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js';
+import {
+  getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect, getRedirectResult, onAuthStateChanged, signOut, reauthenticateWithPopup, signInAnonymously, updateProfile
+} from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js';
+import {
+  initializeFirestore, persistentLocalCache, persistentMultipleTabManager,
+  collection, doc, onSnapshot, addDoc, updateDoc, setDoc, deleteDoc, getDoc, writeBatch, serverTimestamp,
+  query, where, orderBy, limitToLast, limit, getDocs, arrayUnion, arrayRemove, deleteField
+} from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js';
+import { firebaseConfig, PHOTO_API } from './firebase-config.js';
+
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+let db;
+try { db = initializeFirestore(app, { localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }) }); }
+catch { db = initializeFirestore(app, {}); }
+
+/* ================= state ================= */
+const GEN_COLORS = ['#9C3D10', '#1F4E79', '#2E6B3A', '#7A4B00', '#5B2C83', '#00616B', '#8A1E3C', '#3D3A36', '#A0541A', '#2E5E1E'];
+const genColor = g => GEN_COLORS[g % GEN_COLORS.length];
+const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Africa/Windhoek';
+
+const S = { activity: [],
+  persons: new Map(), kids: new Map(), depth: new Map(), rootId: null,
+  expanded: new Set(), selected: null, pos: new Map(), tab: 'tree', firstRender: true, view: 'tree',
+  user: null, email: null, isAdmin: false, myPersonId: null, helps: [], myClaim: null, ownerReady: false,
+  thumbs: new Map(), fullPhotos: new Map(),
+  members: [], annParts: {}, ann: new Map(), myReports: [], myHelpReqs: [],
+  claims: [], helpReqs: [], reports: [], profiles: new Map(), vols: [], stats: {}, isElder: false, elders: new Map(), noms: [], myNoms: [],
+  newsFilter: 'upcoming', adminTab: 'requests',
+  settings: JSON.parse(localStorage.getItem('ft-settings') || '{}'),
+};
+S.settings.scale ||= 1;
+
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const initials = n => (n || '?').trim().split(/\s+/).slice(0, 2).map(w => w[0]).join('').toUpperCase();
+const childIds = id => S.kids.get(id) || [];
+const P = id => S.persons.get(id);
+const plural = (n, w) => `${n} ${w}${n === 1 ? '' : (w === 'child' ? 'ren' : 's')}`;
+const clean = s => String(s || '').trim().replace(/\s+/g, ' ');
+function descendantsCount(id) { let n = 0; const st = [...childIds(id)]; while (st.length) { const c = st.pop(); n++; st.push(...childIds(c)); } return n; }
+function ancestors(id) { const a = []; let p = P(id)?.parentId; while (p && S.persons.has(p)) { a.unshift(p); p = P(p).parentId; } return a; }
+const isDead = id => !!P(id)?.deceased;
+const year = s => (s ? String(s).slice(0, 4) : '');
+function fmtDate(s, opts = { day: 'numeric', month: 'long', year: 'numeric' }) {
+  if (!s) return ''; const [y, m, d] = s.split('-').map(Number); if (!y) return s;
+  return new Date(y, (m || 1) - 1, d || 1).toLocaleDateString(undefined, opts);
+}
+const thumbOf = id => S.thumbs.get(id) || null;
+function dotHTML(id) {
+  const p = P(id), t = thumbOf(id), mem = isDead(id) ? ' memorial' : '';
+  return `<span class="dot${mem}" style="--c:${genColor(S.depth.get(id) || 0)}" aria-hidden="true">${t ? `<img src="${t}" alt="">` : esc(initials(p?.name))}</span>`;
+}
+
+/* ================= permissions (mirror firestore.rules) ================= */
+const isMember = () => !!S.myPersonId;
+const manages = id => !!id && (S.myPersonId === id || S.helps.includes(id));
+// The family's name for trusted knowledge keepers. Default "Onkungulu Yezimo"; the admin can rename it in Admin → Settings.
+const ELDER_DEFAULT = 'Onkungulu Yezimo';
+let ELDER = ELDER_DEFAULT;
+const isEditor = () => S.isAdmin || S.isElder;        // admin or approved Onkungulu Yezimo
+const canAddChild = id => isEditor() || manages(id);
+const canEdit = id => isEditor() || manages(id) || manages(P(id)?.parentId);
+const canPhoto = id => isEditor() || manages(id) || manages(P(id)?.parentId);
+const canSeePhotos = () => S.isAdmin || isMember();
+
+/* ================= toast ================= */
+let toastT;
+function toast(msg, err = false) {
+  const t = $('#toast'); t.textContent = msg; t.className = 'toast show' + (err ? ' err' : '');
+  clearTimeout(toastT); toastT = setTimeout(() => t.className = 'toast', 4200);
+}
+function friendlyError(e) {
+  if (e?.code === 'permission-denied') return 'You do not have permission to do that.';
+  if (e?.code === 'auth/popup-closed-by-user') return 'The Google window was closed before finishing.';
+  if (e?.code === 'auth/unauthorized-domain') return 'This website is not yet authorised for Google sign-in.';
+  return e?.message || 'Something went wrong.';
+}
+
+/* ================= splash ================= */
+const splashStart = performance.now();
+let splashDone = false;
+function hideSplash() {
+  if (splashDone) return; splashDone = true;
+  const wait = Math.max(0, (reduceMotion ? 300 : 3100) - (performance.now() - splashStart));
+  setTimeout(() => { $('#splash')?.classList.add('out'); setTimeout(() => $('#splash')?.remove(), 800); }, wait);
+}
+setTimeout(hideSplash, 8000);
+
+/* ================= settings ================= */
+const SCALES = [0.9, 1, 1.2, 1.45, 1.7];
+function saveSettings() { localStorage.setItem('ft-settings', JSON.stringify(S.settings)); }
+function setTopVar() {}
+addEventListener('resize', setTopVar);
+function applySettings(rerender = true) {
+  document.documentElement.style.setProperty('--scale', S.settings.scale);
+  document.documentElement.classList.toggle('hc', !!S.settings.hc);
+  $('#contrast').setAttribute('aria-pressed', String(!!S.settings.hc));
+  document.querySelector('meta[name=theme-color]').content = S.settings.hc ? '#000000' : '#141210';
+  setTopVar();
+  if (rerender && S.rootId) rebuildTree();
+}
+function bumpScale(d) {
+  const i = SCALES.indexOf(+S.settings.scale);
+  S.settings.scale = SCALES[Math.max(0, Math.min(SCALES.length - 1, (i < 0 ? 1 : i) + d))];
+  saveSettings(); applySettings(); toast(`Text size ${Math.round(S.settings.scale * 100)}%`);
+}
+$('#text-inc').onclick = () => bumpScale(1);
+$('#text-dec').onclick = () => bumpScale(-1);
+$('#contrast').onclick = () => { S.settings.hc = !S.settings.hc; saveSettings(); applySettings(); toast(S.settings.hc ? 'High contrast on' : 'High contrast off'); };
+
+/* ================= zebra family tree (D3, pan + zoom) =================
+   Every relative is a zebra medallion with a standing mane. Like real zebras, no two have the same
+   stripes: each person's pattern is drawn from their own id. Branches are striped like a zebra's coat. */
+const svg = d3.select('#tree');
+svg.append('defs').html(`
+  <radialGradient id="zGlow"><stop offset="0" stop-color="#ffb347" stop-opacity=".85"/><stop offset=".6" stop-color="#ffb347" stop-opacity=".3"/><stop offset="1" stop-color="#ffb347" stop-opacity="0"/></radialGradient>
+  <radialGradient id="zSand" cy=".25" r=".8"><stop offset="0" stop-color="#e9c27f"/><stop offset="1" stop-color="#b9772f"/></radialGradient>
+  <radialGradient id="zShine" cx=".35" cy=".3" r=".75"><stop offset="0" stop-color="#fff" stop-opacity=".45"/><stop offset=".55" stop-color="#fff" stop-opacity="0"/><stop offset="1" stop-color="#7a3a17" stop-opacity=".22"/></radialGradient>
+  <clipPath id="avClip" clipPathUnits="objectBoundingBox"><circle cx=".5" cy=".5" r=".5"/></clipPath>`);
+// ---- a unique stripe pattern per person (unit circle, radius 1) ----
+const stripeCache = new Map();
+function hashStr(s) { let h = 2166136261; for (const c of String(s)) { h ^= c.charCodeAt(0); h = Math.imul(h, 16777619); } return h >>> 0; }
+function rng(seed) { let a = seed || 1; return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+function stripesFor(id) {
+  if (stripeCache.has(id)) return stripeCache.get(id);
+  const r = rng(hashStr(id)), rot = -32 + r() * 64, bend = .25 + r() * .45, n = 4 + Math.floor(r() * 3), f = v => v.toFixed(3);
+  let d = '', x = -1.25 + r() * .25;
+  for (let i = 0; i < n && x < 1.3; i++) {
+    const w = .16 + r() * .16, b = bend * (r() < .5 ? 1 : .6) * (1 + i * .06), top = -1.3 + r() * .2, bot = 1.3 - r() * .2;
+    d += `M${f(x - w / 2)},${f(top)}Q${f(x + b - w / 2)},0 ${f(x - w / 2)},${f(bot)}L${f(x + w / 2)},${f(bot)}Q${f(x + b + w / 2)},0 ${f(x + w / 2)},${f(top)}Z`;
+    if (r() < .35) { const y = -.2 + r() * .7, L = .35 + r() * .3; d += `M${f(x + w / 2)},${f(y - .07)}L${f(x + w / 2 + L)},${f(y + .12)}L${f(x + w / 2 + L)},${f(y + .24)}L${f(x + w / 2)},${f(y + .09)}Z`; }
+    x += w + .2 + r() * .14;
+  }
+  const out = { d, rot }; stripeCache.set(id, out); return out;
+}
+const gRoot = svg.append('g');
+const gSoil = gRoot.append('g').attr('class', 'soil');
+const gLinks = gRoot.append('g');
+const gLeaves = gRoot.append('g');
+const gNodes = gRoot.append('g');
+const gFx = gRoot.append('g');
+const zoom = d3.zoom().scaleExtent([0.12, 2.5]).on('zoom', e => gRoot.attr('transform', e.transform));
+svg.call(zoom).on('dblclick.zoom', null);
+
+function dims() {
+  const s = +S.settings.scale;
+  const HW = 36 * s, HH = 36 * s, ST = 12 * s, LW = 184 * s, LH = 60 * s, LY = 12 * s;   // HW = HH = medallion diameter
+  return { s, HW, HH, ST, LW, LH, LY, gapX: LW + 26 * s, gapY: HH + ST + LH + LY + 58 * s };
+}
+function splitName(name, max) {
+  if (name.length <= max) return [name];
+  let a = '';
+  for (const w of name.split(' ')) { if ((a + ' ' + w).trim().length > max) break; a = (a + ' ' + w).trim(); }
+  if (!a) a = name.slice(0, max);
+  let b = name.slice(a.length).trim(); if (b.length > max) b = b.slice(0, max - 1) + '…';
+  return [a, b];
+}
+// striped stems run from the top of the parent's mane up to the base of the child's stalk
+const headTop = p => { const { ST, HH, s } = dims(); return { x: p.x, y: p.y - ST - HH - 8 * s }; };
+function stemPts(a, b) { const t = headTop(a), m = (t.y + b.y) / 2; return [t, { x: t.x, y: m }, { x: b.x, y: m }, b]; }
+const stemPath = (a, b) => { const [p0, p1, p2, p3] = stemPts(a, b); return `M${p0.x},${p0.y}C${p1.x},${p1.y} ${p2.x},${p2.y} ${p3.x},${p3.y}`; };
+const stemW = d => Math.max(4, 10 - d.target.depth) * +S.settings.scale;
+const scrPos = d => ({ x: d.x, y: -d.y });
+
+function update(sourceId, animate = true) {
+  if (!S.rootId) return;
+  const { s, HW, HH, ST, LW, LH, LY, gapX, gapY } = dims();
+  const dur = animate && !reduceMotion ? 600 : 0;
+  const root = d3.hierarchy(S.rootId, id => (S.expanded.has(id) ? childIds(id) : null));
+  d3.tree().nodeSize([gapX, gapY]).separation((a, b) => (a.parent === b.parent ? 1 : 1.2))(root);
+  const nodes = root.descendants(), links = root.links();
+  const newPos = new Map(nodes.map(d => [d.data, scrPos(d)]));
+  const src = sourceId && (newPos.get(sourceId) || S.pos.get(sourceId));
+  const srcOld = sourceId && (S.pos.get(sourceId) || newPos.get(sourceId));
+  const hiSet = new Set(S.selected ? [...ancestors(S.selected), S.selected] : []);
+  const from = d => S.pos.get(d.source.data) || srcOld || scrPos(d.source);
+
+  // savanna ground under the family root: sand, grass tufts and roots reaching down
+  gSoil.selectAll('*').remove();
+  const tufts = [-250, -190, -120, 95, 160, 235].map((x, i) => `M${x},0 l${-6 + i % 2 * 3},-18 M${x + 5},0 l2,-24 M${x + 10},0 l${7 - i % 3},-16`).join(' ');
+  gSoil.attr('transform', `translate(0,${LY + LH + 26 * s})`).html(`
+    <path class="root-line" d="M0,0 C-20,30 -70,40 -110,80 M0,0 C10,40 -10,70 0,120 M0,0 C25,30 70,45 120,70 M-40,30 C-60,50 -55,75 -75,95 M45,32 C60,55 80,60 95,95" transform="scale(${s})"/>
+    <ellipse class="mound" cx="0" cy="0" rx="${300 * s}" ry="${30 * s}" fill="url(#zSand)"/>
+    <ellipse cx="0" cy="${-6 * s}" rx="${200 * s}" ry="${10 * s}" fill="#f4d79e" opacity=".6"/>
+    <path class="grass" d="${tufts}" transform="scale(${s}) translate(0,-4)"/>`);
+
+  // striped stems: an ink band with ivory stripes laid over it
+  const link = gLinks.selectAll('path.stem').data(links, d => d.target.data);
+  const linkEnter = link.enter().append('path').attr('class', 'stem').attr('d', d => { const o = from(d); return stemPath(o, o); });
+  link.merge(linkEnter)
+    .classed('hi', d => hiSet.has(d.target.data)).classed('mem', d => isDead(d.target.data))
+    .attr('stroke-width', stemW)
+    .transition().duration(dur).ease(d3.easeCubicOut).attr('d', d => stemPath(scrPos(d.source), scrPos(d.target)));
+  link.exit().transition().duration(dur * .8).ease(d3.easeCubicIn).attr('d', () => { const o = src || { x: 0, y: 0 }; return stemPath(o, o); }).remove();
+
+  const stripe = gLeaves.selectAll('path.stem-stripes').data(links, d => d.target.data);
+  const stripeEnter = stripe.enter().append('path').attr('class', 'stem-stripes').attr('d', d => { const o = from(d); return stemPath(o, o); });
+  stripe.merge(stripeEnter).classed('mem', d => isDead(d.target.data)).classed('hi', d => hiSet.has(d.target.data))
+    .attr('stroke-width', d => stemW(d) - 2.6 * s).attr('stroke-dasharray', `${5 * s} ${6 * s}`)
+    .transition().duration(dur).ease(d3.easeCubicOut).attr('d', d => stemPath(scrPos(d.source), scrPos(d.target)));
+  stripe.exit().transition().duration(dur * .8).ease(d3.easeCubicIn).attr('d', () => { const o = src || { x: 0, y: 0 }; return stemPath(o, o); }).remove();
+
+  // zebra medallions
+  const node = gNodes.selectAll('g.node').data(nodes, d => d.data);
+  const enter = node.enter().append('g').attr('class', 'node grow').attr('tabindex', 0).attr('role', 'button')
+    .attr('transform', d => { const o = (d.parent && S.pos.get(d.parent.data)) || srcOld || scrPos(d); return `translate(${o.x},${o.y}) scale(.3)`; })
+    .attr('opacity', 0)
+    .on('click', (e, d) => onNodeActivate(d.data, e))
+    .on('keydown', (e, d) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onNodeActivate(d.data, e); } });
+  enter.append('ellipse').attr('class', 'glow').attr('fill', 'url(#zGlow)');
+  enter.append('path').attr('class', 'stalk');
+  const head = enter.append('g').attr('class', 'head');
+  head.append('path').attr('class', 'mane');
+  head.append('circle').attr('class', 'head-body');
+  const sg = head.append('g').attr('class', 'head-stripes').attr('clip-path', 'url(#avClip)');
+  sg.append('rect').attr('class', 'stripe-box');
+  sg.append('path').attr('class', 'stripe-d');
+  head.append('circle').attr('class', 'head-shine').attr('fill', 'url(#zShine)');
+  head.append('circle').attr('class', 'head-ring');
+  const badge = enter.append('g').attr('class', 'kids-badge'); badge.append('circle'); badge.append('text');
+  const lab = enter.append('g').attr('class', 'label');
+  lab.append('rect').attr('class', 'card');
+  lab.append('circle').attr('class', 'av-bg');
+  lab.append('text').attr('class', 'ini');
+  lab.append('image').attr('class', 'photo').attr('clip-path', 'url(#avClip)').attr('preserveAspectRatio', 'xMidYMid slice');
+  lab.append('text').attr('class', 'name');
+  lab.append('text').attr('class', 'sub');
+  for (const [cls, txt] of [['tag-mem', '† IN MEMORY'], ['tag-me', 'YOU'], ['tag-help', 'HELPING']]) {
+    const t = lab.append('g').attr('class', `tag ${cls}`); t.append('rect'); t.append('text').text(txt);
+  }
+  enter.append('title');
+
+  const all = node.merge(enter);
+  all.each(function (d) {
+    const id = d.data, p = P(id), g = d3.select(this);
+    const gen = S.depth.get(id) || 0, dead = !!p.deceased, kids = childIds(id).length, open = S.expanded.has(id) && kids > 0;
+    const me = S.myPersonId === id, helping = S.helps.includes(id);
+    const thumb = canSeePhotos() ? thumbOf(id) : null;
+    const lines = splitName((dead ? '† ' : '') + p.name, 17);
+    const hw = HW * (kids ? 1 : .84), hh = HH * (kids ? 1 : .84);
+    g.attr('style', `--c:${genColor(gen)}`)
+      .classed('open', open).classed('leafy', !kids).classed('selected', S.selected === id).classed('me', me).classed('helping', helping).classed('deceased', dead).classed('hi', hiSet.has(id))
+      .attr('aria-label', `${p.name}.${dead ? ' Deceased, in loving memory' + (p.deathDate ? ', passed away ' + fmtDate(p.deathDate) : '') + '.' : ''} Generation ${gen + 1}. ${kids ? plural(kids, 'child') + (open ? ', shown' : ', hidden') : 'No children recorded'}.${me ? ' This is you.' : ''}${helping ? ' You are helping this person.' : ''}`)
+      .attr('aria-expanded', kids ? String(open) : null);
+    const R = hw / 2, cy0 = -ST - R;
+    g.select('.glow').attr('cx', 0).attr('cy', cy0).attr('rx', hw * 1.7).attr('ry', hh * 1.1);
+    g.select('.stalk').attr('d', `M0,${LY}L0,${-ST}`).attr('stroke-width', 3.5 * s);
+    g.select('.head-body').attr('cx', 0).attr('cy', cy0).attr('r', R);
+    const zs = stripesFor(id);
+    g.select('.head-stripes').attr('transform', `translate(0,${cy0}) scale(${R}) rotate(${zs.rot})`);
+    g.select('.stripe-box').attr('x', -1).attr('y', -1).attr('width', 2).attr('height', 2);
+    g.select('.stripe-d').attr('d', zs.d);
+    g.select('.head-shine').attr('cx', 0).attr('cy', cy0).attr('r', R);
+    g.select('.head-ring').attr('cx', 0).attr('cy', cy0).attr('r', R).attr('stroke-width', 2.6 * s);
+    // a standing zebra mane along the top of the medallion
+    let mane = '';
+    for (let i = 0; i < 13; i++) {
+      const ang = Math.PI * (1.08 + i * 0.84 / 12), L = (i % 2 ? 6 : 9.5) * s;
+      const ex = Math.cos(ang) * (R - 1), ey = cy0 + Math.sin(ang) * (R - 1);
+      mane += `M${ex.toFixed(1)},${ey.toFixed(1)}l${(Math.cos(ang) * L).toFixed(1)},${(Math.sin(ang) * L).toFixed(1)}`; }
+    g.select('.mane').attr('d', mane).attr('stroke-width', 3.2 * s);
+    const b = g.select('.kids-badge').style('display', kids ? null : 'none').attr('transform', `translate(${R + 7 * s},${-ST - hh + 6 * s})`);
+    b.select('circle').attr('r', 9.5 * s);
+    b.select('text').attr('font-size', (kids > 99 ? 8 : 10) * s).text(open ? '−' : kids);
+    // name card tied to the stalk
+    const L = g.select('.label').attr('transform', `translate(0,${LY})`);
+    L.select('.card').attr('x', -LW / 2).attr('y', 0).attr('width', LW).attr('height', LH).attr('rx', LH / 2);
+    const ar = LH / 2 - 7 * s, ax = -LW / 2 + LH / 2 + 1 * s, ay = LH / 2;
+    L.select('.av-bg').attr('cx', ax).attr('cy', ay).attr('r', ar);
+    L.select('.ini').attr('x', ax).attr('y', ay).attr('font-size', 13 * s).text(initials(p.name)).style('display', thumb ? 'none' : null);
+    L.select('.photo').attr('x', ax - ar).attr('y', ay - ar).attr('width', 2 * ar).attr('height', 2 * ar).attr('href', thumb || null).style('display', thumb ? null : 'none');
+    const tx = ax + ar + 8 * s, nameT = L.select('.name').attr('font-size', 13.5 * s);
+    nameT.selectAll('tspan').remove();
+    const y0 = lines.length > 1 ? 17 * s : 23 * s;
+    lines.forEach((ln, i) => nameT.append('tspan').attr('x', tx).attr('y', y0 + i * 15 * s).attr('dominant-baseline', 'central').text(ln));
+    L.select('.sub').attr('x', tx).attr('y', (lines.length > 1 ? 47 : 41) * s).attr('dominant-baseline', 'central').attr('font-size', 11 * s)
+      .text(dead ? `In memory${p.deathDate ? ' · † ' + year(p.deathDate) : ''}` : `Gen ${gen + 1}${kids ? ' · ' + plural(kids, 'child') : ''}`);
+    let cx = LW / 2 - 10 * s;
+    for (const [cls, on, w] of [['tag-mem', dead, 96], ['tag-me', me, 44], ['tag-help', helping, 74]]) {
+      const t = g.select('.' + cls).style('display', on ? null : 'none'); if (!on) continue;
+      const ww = w * s; cx -= ww / 2;
+      t.attr('transform', `translate(${cx},0)`);
+      t.select('rect').attr('x', -ww / 2).attr('y', -10 * s).attr('width', ww).attr('height', 20 * s).attr('rx', 10 * s);
+      t.select('text').attr('font-size', 10 * s);
+      cx -= ww / 2 + 5 * s;
+    }
+    g.select('title').text(`${dead ? '† ' : ''}${p.name} — ${kids ? (open ? 'click to fold the branch' : 'click to grow the branch') : 'no children recorded'}`);
+  });
+
+  all.transition().duration(dur).ease(d3.easeBackOut.overshoot(.9)).attr('transform', d => { const q = scrPos(d); return `translate(${q.x},${q.y}) scale(1)`; }).attr('opacity', 1);
+  if (dur) enter.transition().delay((d, i) => Math.min(i * 30, 360)).duration(dur).ease(d3.easeBackOut.overshoot(1.1))
+    .attr('transform', d => { const q = scrPos(d); return `translate(${q.x},${q.y}) scale(1)`; }).attr('opacity', 1);
+  setTimeout(() => enter.classed('grow', false), dur + 900);
+  node.exit().transition().duration(dur * .8).ease(d3.easeCubicIn)
+    .attr('transform', () => { const o = src || { x: 0, y: 0 }; return `translate(${o.x},${o.y}) scale(.2)`; }).attr('opacity', 0).remove();
+  gNodes.selectAll('g.node').sort((a, b) => (b.depth - a.depth) || (a.x - b.x));
+  S.pos = newPos;
+  renderCrumbs();
+}
+function rebuildTree() { gNodes.selectAll('*').remove(); gLinks.selectAll('*').remove(); gLeaves.selectAll('*').remove(); S.pos.clear(); update(null, false); }
+
+function burst(id) {
+  if (reduceMotion) return;
+  const p = S.pos.get(id); if (!p) return;
+  const { s, ST, HH } = dims(), dead = isDead(id);
+  const cx = p.x, cy = p.y - ST - HH / 2;
+  gFx.append('ellipse').attr('class', 'ripple').attr('cx', cx).attr('cy', cy).attr('rx', 22 * s).attr('ry', 22 * s).attr('opacity', .9)
+    .transition().duration(750).ease(d3.easeCubicOut).attr('rx', 110 * s).attr('ry', 110 * s).attr('opacity', 0).remove();
+  // a burst of zebra stripes flying outwards, spinning as they go
+  const colors = dead ? ['#ffffff', '#c3c6cc', '#55595f'] : ['#141210', '#fbf6ec', '#141210', '#e8892b'];
+  for (let i = 0; i < 20; i++) {
+    const a = (Math.PI * 2 * i) / 20 + Math.random() * .25, d = (60 + Math.random() * 70) * s, deg = a * 180 / Math.PI;
+    const w = (3 + Math.random() * 2.5) * s, h = (12 + Math.random() * 10) * s;
+    gFx.append('rect').attr('class', 'spark').attr('x', -w / 2).attr('y', -h / 2).attr('width', w).attr('height', h).attr('rx', w / 2)
+      .attr('fill', colors[i % colors.length]).attr('stroke', i % 4 === 1 ? '#141210' : 'none').attr('stroke-width', .8 * s)
+      .attr('transform', `translate(${cx},${cy}) rotate(${deg + 90}) scale(.4)`)
+      .transition().duration(700 + Math.random() * 350).ease(d3.easeCubicOut)
+      .attr('transform', `translate(${cx + Math.cos(a) * d},${cy + Math.sin(a) * d + 18 * s}) rotate(${deg + 90 + (Math.random() < .5 ? -1 : 1) * 160}) scale(1)`)
+      .attr('opacity', 0).remove();
+  }
+}
+function visibleBox() {
+  const box = svg.node().getBoundingClientRect(), pn = $('#panel');
+  let right = box.right;
+  if (!pn.hidden && innerWidth > 760) right = Math.min(right, pn.getBoundingClientRect().left - 8);
+  const bottom = (!pn.hidden && innerWidth <= 760) ? Math.min(box.bottom, pn.getBoundingClientRect().top) : box.bottom;
+  return { box, w: Math.max(120, right - box.left), h: Math.max(160, bottom - box.top) };
+}
+function focusOn(id, { k, dur = 750, fy = .55 } = {}) {
+  const p = S.pos.get(id); if (!p) return;
+  const { box, w, h } = visibleBox(); if (!box.width) return;
+  const { ST, HH } = dims();
+  const cur = d3.zoomTransform(svg.node());
+  const scale = k ?? Math.max(cur.k, box.width < 700 ? .6 : .8);
+  const tx = w / 2 - p.x * scale, ty = h * fy - (p.y - ST - HH / 2) * scale;
+  svg.transition().duration(reduceMotion ? 0 : dur).ease(d3.easeCubicInOut).call(zoom.transform, d3.zoomIdentity.translate(tx, ty).scale(scale));
+}
+function fitAll(maxK = 1.1) {
+  const b = gRoot.node().getBBox(); if (!b.width) return;
+  const { w, h } = visibleBox();
+  const k = Math.min(maxK, .92 / Math.max(b.width / w, b.height / h));
+  svg.transition().duration(reduceMotion ? 0 : 750).call(zoom.transform, d3.zoomIdentity.translate(w / 2 - (b.x + b.width / 2) * k, h / 2 - (b.y + b.height / 2) * k).scale(k));
+}
+$('#zoom-in').onclick = () => svg.transition().duration(300).call(zoom.scaleBy, 1.3);
+$('#zoom-out').onclick = () => svg.transition().duration(300).call(zoom.scaleBy, 1 / 1.3);
+$('#zoom-fit').onclick = () => fitAll();
+function collapseAll() { S.expanded = new Set([S.rootId]); S.selected = null; update(S.rootId); setTimeout(() => fitAll(1), 60); }
+$('#collapse-all').onclick = collapseAll;
+
+function onNodeActivate(id, ev) {
+  const wasSelected = S.selected === id;
+  if (childIds(id).length) { if (S.expanded.has(id) && wasSelected) collapse(id); else S.expanded.add(id); }
+  S.selected = id; update(id); burst(id); openPanel(id);
+  setTimeout(() => focusOn(id), 60);
+  if (ev?.type === 'keydown') setTimeout(() => gNodes.selectAll('g.node').filter(d => d.data === id).node()?.focus(), 650);
+}
+function collapse(id) { const st = [id]; while (st.length) { const c = st.pop(); S.expanded.delete(c); st.push(...childIds(c)); } }
+function openBranch(id) {
+  if (!S.persons.has(id)) return;
+  ancestors(id).forEach(a => S.expanded.add(a)); S.expanded.add(id);
+  S.selected = id;
+  if (S.view !== 'tree') setView('tree');
+  if (S.tab !== 'tree') { S.tab = 'tree'; setTabs(); }
+  update(id); setTimeout(() => { focusOn(id); burst(id); }, 80);
+  const tw = $('#tree-wrap'); if (tw.getBoundingClientRect().top < 0 || tw.getBoundingClientRect().top > innerHeight * .5) tw.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'start' });
+}
+function reveal(id) { openBranch(id); openPanel(id); }
+function renderBranch() { if (!S.rootId) return; update(null, false); if (S.tab === 'list') renderOutline(); }
+
+/* ----- lineage crumbs ----- */
+function renderCrumbs() {
+  const id = S.selected && S.persons.has(S.selected) ? S.selected : S.rootId; if (!id) return;
+  $('#crumbs').innerHTML = [...ancestors(id), id].map(x => `<button data-go="${x}"${x === id ? ' aria-current="location"' : ''}>${isDead(x) ? '† ' : ''}${esc(P(x).name)}</button>`).join('');
+  const cr = $('#crumbs'); cr.scrollLeft = cr.scrollWidth;
+}
+$('#crumbs').addEventListener('click', e => { const b = e.target.closest('[data-go]'); if (b) reveal(b.dataset.go); });
+
+/* ----- tabs: tree / outline ----- */
+function setTabs() {
+  $('#tab-tree').setAttribute('aria-pressed', String(S.tab === 'tree')); $('#tab-list').setAttribute('aria-pressed', String(S.tab === 'list'));
+  $('#tree-wrap').hidden = S.tab !== 'tree'; $('#list').hidden = S.tab !== 'list';
+}
+$('#tab-tree').onclick = () => { S.tab = 'tree'; setTabs(); };
+$('#tab-list').onclick = () => { S.tab = 'list'; setTabs(); renderOutline(); };
+
+/* ----- outline ----- */
+let outlineIds = [];
+function renderOutline() {
+  const raw = $('#q').value.trim().toLowerCase(), q = raw.length >= 2 ? raw : '';
+  const hit = s => q ? esc(s).replace(new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), m => `<mark>${m}</mark>`) : esc(s);
+  const memo = new Map();
+  const keep = id => { if (!q) return true; if (memo.has(id)) return memo.get(id); const r = P(id).name.toLowerCase().includes(q) || childIds(id).some(keep); memo.set(id, r); return r; };
+  outlineIds = [];
+  const li = (id, depth) => {
+    const k = outlineIds.push(id) - 1, all = childIds(id), kids = all.filter(keep), o = depth < 1 || !!q, dead = isDead(id);
+    return `<li class="${o ? '' : 'c'}"><div>${all.length ? `<button class="tg" data-tg aria-expanded="${o}" aria-label="Show or hide children of ${esc(P(id).name)}">${o ? '−' : '+'}</button>` : '<span class="dotx" aria-hidden="true">•</span>'}<button class="n${dead ? ' mem' : ''}${id === S.selected ? ' on' : ''}" data-n="${k}">${dotHTML(id)}<span>${dead ? '† ' : ''}${hit(P(id).name)}</span><span class="ct">${dead ? 'In memory' : all.length ? plural(all.length, 'child') : ''}</span></button></div>${kids.length ? '<ul>' + kids.map(c => li(c, depth + 1)).join('') + '</ul>' : ''}</li>`;
+  };
+  $('#list').innerHTML = S.rootId && keep(S.rootId) ? '<ul>' + li(S.rootId, 0) + '</ul>' : `<p class="empty">No one matches “${esc(q)}”.</p>`;
+}
+$('#list').addEventListener('click', e => {
+  const t = e.target.closest('[data-tg]');
+  if (t) { const l = t.closest('li'); l.classList.toggle('c'); const o = !l.classList.contains('c'); t.textContent = o ? '−' : '+'; t.setAttribute('aria-expanded', String(o)); return; }
+  const b = e.target.closest('[data-n]'); if (b) openPanel(outlineIds[+b.dataset.n]);
+});
+
+/* ----- search ----- */
+const sInput = $('#q'), sList = $('#search-results');
+let sIdx = -1, sItems = [];
+sInput.addEventListener('input', () => {
+  if (S.tab === 'list') { renderOutline(); sList.hidden = true; return; }
+  const q = sInput.value.trim().toLowerCase();
+  if (q.length < 2) { sList.hidden = true; sInput.setAttribute('aria-expanded', 'false'); return; }
+  sItems = [...S.persons.values()].filter(p => p.name.toLowerCase().includes(q))
+    .sort((a, b) => a.name.toLowerCase().indexOf(q) - b.name.toLowerCase().indexOf(q) || a.name.localeCompare(b.name)).slice(0, 15);
+  sIdx = -1;
+  sList.innerHTML = sItems.length ? sItems.map((p, i) => {
+    const par = P(p.parentId), g = S.depth.get(p.id) || 0;
+    return `<li role="option" id="sr-${i}" data-id="${p.id}" aria-selected="false">${dotHTML(p.id)}
+      <span><span class="r-name">${p.deceased ? '† ' : ''}${esc(p.name)}</span><br><span class="r-sub">${p.deceased ? 'In memory · ' : ''}Gen ${g + 1}${par ? ` · child of ${esc(par.name)}` : ''}</span></span></li>`;
+  }).join('') : '<li class="empty" role="option" aria-disabled="true">No matches</li>';
+  sList.hidden = false; sInput.setAttribute('aria-expanded', 'true');
+});
+sInput.addEventListener('keydown', e => {
+  if (sList.hidden) return;
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault(); sIdx = Math.max(0, Math.min(sItems.length - 1, sIdx + (e.key === 'ArrowDown' ? 1 : -1)));
+    sList.querySelectorAll('li').forEach((li, i) => li.setAttribute('aria-selected', String(i === sIdx)));
+    sInput.setAttribute('aria-activedescendant', `sr-${sIdx}`); sList.querySelector(`#sr-${sIdx}`)?.scrollIntoView({ block: 'nearest' });
+  } else if (e.key === 'Enter' && sItems.length) { e.preventDefault(); pickSearch(sItems[Math.max(0, sIdx)].id); }
+  else if (e.key === 'Escape') sList.hidden = true;
+});
+sList.addEventListener('click', e => { const li = e.target.closest('li[data-id]'); if (li) pickSearch(li.dataset.id); });
+document.addEventListener('click', e => { if (!e.target.closest('.search')) sList.hidden = true; });
+function pickSearch(id) { sList.hidden = true; sInput.value = ''; sInput.setAttribute('aria-expanded', 'false'); reveal(id); }
+
+/* ----- stats & legend ----- */
+function countUp(el, to) {
+  const from = +el.textContent || 0; if (reduceMotion || from === to) { el.textContent = to; return; }
+  d3.select(el).transition().duration(1200).ease(d3.easeCubicOut).tween('text', () => { const i = d3.interpolateRound(from, to); return t => el.textContent = i(t); });
+}
+function renderLegend(maxGen) {
+  $('#legend').innerHTML = `<span><i class="lg-head"></i>Family branch: tap to grow</span><span><i class="lg-head mem"></i>† In memory</span>` +
+    Array.from({ length: maxGen + 1 }, (_, g) => `<span style="--c:${genColor(g)}"><i class="lg-dot"></i>Gen ${g + 1}</span>`).join('');
+}
+
+/* ================= panel ================= */
+const CANDLE = `<svg class="candle" viewBox="0 0 44 92" aria-hidden="true"><path class="flame" d="M22 3c6 8 7 13 7 16a7 7 0 0 1-14 0c0-3 1-8 7-16z" fill="#FEC017"/><path class="flame" d="M22 11c3 4 3.5 6.5 3.5 8a3.5 3.5 0 0 1-7 0c0-1.5.5-4 3.5-8z" fill="#fff" opacity=".85"/><rect x="20.5" y="26" width="3" height="7" fill="#1D1D1F"/><rect x="10" y="33" width="24" height="56" rx="4" fill="#FFFFFF" stroke="#1D1D1F" stroke-width="2.5"/></svg>`;
+function btn(act, cls, ico, label) { return BTN(act, cls, ico, label); }
+const BTN = (act, cls, ico, label) => `<button class="btn ${cls}" data-act="${act}"><svg class="ico" aria-hidden="true"><use href="#${ico}"/></svg>${label}</button>`;
+
+function openPanel(id) {
+  const p = P(id); if (!p) return;
+  const gen = S.depth.get(id) || 0, c = genColor(gen), dead = !!p.deceased;
+  const kids = childIds(id), desc = descendantsCount(id), anc = ancestors(id);
+  const panel = $('#panel'); panel.style.setProperty('--c', c); panel.dataset.id = id;
+  const me = S.myPersonId === id, helping = S.helps.includes(id);
+  const myHelpReq = S.myHelpReqs.find(r => r.personId === id);
+  const thumb = canSeePhotos() ? thumbOf(id) : null;
+  const full = canSeePhotos() ? S.fullPhotos.get(id) : null;
+
+  let h = `<div class="p-hero${dead ? ' memorial' : ''}">
+      <div class="p-avatar" id="p-avatar" aria-hidden="true">${(full || thumb) ? `<img src="${full || thumb}" alt="">` : esc(initials(p.name))}</div>
+      <h2 id="panel-name">${dead ? '† ' : ''}${esc(p.name)}</h2>
+      <p class="p-meta">Generation ${gen + 1} · ${plural(kids.length, 'child')} · ${desc} descendant${desc === 1 ? '' : 's'}</p>
+      <div class="p-tags">
+        ${dead ? '<span class="p-tag mem">† In loving memory</span>' : ''}
+        ${me ? '<span class="p-tag gold">This is you</span>' : ''}
+        ${S.myPersonId && S.myPersonId === p.parentId ? '<span class="p-tag gold">Your child</span>' : ''}
+        ${helping ? '<span class="p-tag gold">You are helping</span>' : ''}
+        ${id === S.rootId ? '<span class="p-tag">Family root</span>' : ''}
+        ${isElderPerson(id) ? `<span class="p-tag gold">${esc(ELDER)}</span>` : ''}
+      </div></div>`;
+  if (dead) {
+    h += `<section class="p-section"><h3>In loving memory</h3><div class="memorial-box">${CANDLE}<dl>
+      <div><dt>Passed away</dt><dd>${p.deathDate ? esc(fmtDate(p.deathDate)) : 'Date not recorded'}</dd></div>
+      <div><dt>Laid to rest</dt><dd>${p.burialDate ? esc(fmtDate(p.burialDate)) : 'Date not recorded'}</dd></div>
+      <div><dt>Resting place</dt><dd>${p.burialPlace ? esc(p.burialPlace) : 'Not recorded'}</dd></div>
+      </dl></div></section>`;
+  }
+  if (anc.length) h += `<section class="p-section"><h3>Lineage</h3><nav class="lineage" aria-label="Lineage">` +
+    anc.map(a => `<button data-go="${a}">${isDead(a) ? '† ' : ''}${esc(P(a).name)}</button><span class="sep" aria-hidden="true">›</span>`).join('') +
+    `<strong>${esc(p.name)}</strong></nav></section>`;
+  if (p.note) h += `<section class="p-section"><h3>About</h3><p class="p-note">${esc(p.note)}</p></section>`;
+
+  h += `<section class="p-section"><h3>Children (${kids.length})</h3>`;
+  h += kids.length ? '<div class="kids">' + kids.map((k, i) => {
+    const kp = P(k), kc = childIds(k).length, kd = !!kp.deceased;
+    return `<div class="kid-row" style="animation-delay:${Math.min(i * 40, 400)}ms">
+      <button class="kid${kd ? ' memorial' : ''}" data-go="${k}" style="--c:${genColor(gen + 1)}">
+        ${dotHTML(k)}<span class="nm">${kd ? '† ' : ''}${esc(kp.name)}</span>
+        <span class="ct">${kd ? 'In memory' : kc ? plural(kc, 'child') : ''}</span></button>
+      ${canPhoto(k) ? `<button class="icon-act" data-photo="${k}" aria-label="Add or change photo of ${esc(kp.name)}" title="Photo"><svg class="ico" aria-hidden="true"><use href="#i-camera"/></svg></button>` : ''}
+      ${canEdit(k) ? `<button class="icon-act" data-edit="${k}" aria-label="Edit ${esc(kp.name)}" title="Edit"><svg class="ico" aria-hidden="true"><use href="#i-edit"/></svg></button>` : ''}
+    </div>`;
+  }).join('') + '</div>' : '<p class="empty-note">No children recorded yet.</p>';
+  h += '</section>';
+
+  if (!dead) h += profileSectionHTML(id);
+  h += '<section class="p-section"><h3>Actions</h3><div class="actions">';
+  if (canAddChild(id)) h += btn('add', 'primary', 'i-add', 'Add child');
+  if (id === S.rootId && isEditor()) h += btn('ancestor', 'accent', 'i-up', 'Add an earlier generation');
+  if (canEdit(id)) h += btn('edit', 'ghost', 'i-edit', isEditor() ? 'Edit details' : 'Edit name');
+  if (canPhoto(id)) h += btn('photo', 'ghost', 'i-camera', thumbOf(id) ? 'Change photo' : 'Add photo');
+  if (canPhoto(id) && thumbOf(id)) h += btn('rmphoto', 'ghost', 'i-trash', 'Remove photo');
+  h += btn('center', 'ghost', 'i-target', 'Show in tree');
+  if (S.user && !S.isAdmin && !S.myPersonId && !S.myClaim && !dead) h += btn('claim', 'accent', 'i-me', 'This is me');
+  if (isMember() && !manages(id) && !dead && !myHelpReq) h += btn('help', 'ghost', 'i-help', 'Help this person');
+  if (S.user) h += btn('report', 'ghost', 'i-share', 'Share news about this person');
+  if (isMember() && !dead && !isElderPerson(id) && !myNomination(id) && id !== S.myPersonId) h += btn('elder', 'ghost', 'i-people', `Recommend as ${ELDER}`);
+  if (S.isAdmin) {
+    h += btn('link', 'ghost', 'i-link', 'Link Google account');
+    h += btn('actlog', 'ghost', 'i-list', 'Activity log');
+    if (!dead && !isElderPerson(id)) h += btn('makeelder', 'ghost', 'i-people', `Make ${ELDER}`);
+    if (isElderPerson(id)) h += btn('unelder', 'ghost', 'i-people', `Remove ${ELDER} role`);
+    if (id !== S.rootId) h += btn('delete', 'danger', 'i-trash', 'Delete');
+    else if (kids.length === 1) h += btn('rmtop', 'danger', 'i-trash', 'Remove this top ancestor');
+  }
+  h += '</div>';
+  if (!S.user) h += `<p class="perm-note">Sign in (with or without a Google account) and find your own name to add and edit your children.</p>`;
+  else if (myNomination(id) && !isElderPerson(id)) h += `<p class="perm-note">You recommended <strong>${esc(p.name)}</strong> as ${esc(ELDER)}. The admin will decide.</p>`;
+  else if (myHelpReq) h += `<p class="perm-note">Your offer to help <strong>${esc(p.name)}</strong> is waiting for the admin's approval.</p>`;
+  else if (!S.isAdmin && !canAddChild(id) && !canEdit(id)) {
+    h += `<p class="perm-note">${S.myPersonId ? 'You can add and edit your own children. Use “Help this person” to assist someone who is not comfortable with computers.' :
+      S.myClaim ? `Your request to be verified as <strong>${esc(S.myClaim.personName)}</strong> is waiting for the admin.` :
+      'Find yourself in the tree and press “This is me”. Once the admin verifies you, you can add and edit your children.'}</p>`;
+  }
+  h += '</section>';
+
+  $('#panel-body').innerHTML = h; panel.scrollTop = 0;
+  const wasHidden = panel.hidden; panel.hidden = false;
+  requestAnimationFrame(() => panel.classList.add('show'));
+  if (thumb && !full) loadFullPhoto(id);
+}
+function closePanel() {
+  const panel = $('#panel'); panel.classList.remove('show');
+  setTimeout(() => { panel.hidden = true; }, 380);
+}
+$('#panel-close').onclick = closePanel;
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('#panel').hidden && !$('#dialog').open) closePanel(); });
+$('#panel').addEventListener('click', e => {
+  const go = e.target.closest('[data-go]'), ed = e.target.closest('[data-edit]'), ph = e.target.closest('[data-photo]'), act = e.target.closest('[data-act]');
+  const id = $('#panel').dataset.id;
+  if (ed) return editPerson(ed.dataset.edit);
+  if (ph) return pickPhoto(ph.dataset.photo);
+  if (go) return reveal(go.dataset.go);
+  if (!act) return;
+  ({ add: () => addChild(id), edit: () => editPerson(id), ancestor: () => addAncestor(id), rmtop: () => removeTopAncestor(id), center: () => { openBranch(id); },
+     claim: () => claimPerson(id), link: () => linkAccount(id), delete: () => deletePerson(id),
+     help: () => offerHelp(id), actlog: () => showPersonActivity(id), report: () => shareNews(id), photo: () => pickPhoto(id), rmphoto: () => removePhoto(id), profile: () => editProfile(id), elder: () => recommendElder(id),
+     makeelder: () => approveElder(id).catch(e => toast(friendlyError(e), true)),
+     unelder: () => { const em = [...S.elders.entries()].find(([, e]) => e.personId === id)?.[0]; if (em) deleteDoc(doc(db, 'elders', em)).then(() => { toast('Role removed'); logAct('elder.remove', id); }, e => toast(friendlyError(e), true)); } })[act.dataset.act]?.();
+});
+(() => { let y0 = null; const p = $('#panel');
+  p.addEventListener('touchstart', e => { y0 = p.scrollTop <= 0 ? e.touches[0].clientY : null; }, { passive: true });
+  p.addEventListener('touchend', e => { if (y0 !== null && e.changedTouches[0].clientY - y0 > 90 && innerWidth <= 760) closePanel(); y0 = null; });
+})();
+
+/* ================= dialog / forms ================= */
+function field(f) {
+  const id = `f-${f.name}`;
+  if (f.type === 'checkbox') return `<div class="field check"><input id="${id}" name="${f.name}" type="checkbox" ${f.value ? 'checked' : ''}><label for="${id}">${esc(f.label)}</label></div>`;
+  let input;
+  if (f.type === 'textarea') input = `<textarea id="${id}" name="${f.name}" rows="${f.rows || 3}" maxlength="${f.max || 500}" ${f.required ? 'required' : ''}>${esc(f.value || '')}</textarea>`;
+  else if (f.type === 'select') input = `<select id="${id}" name="${f.name}">${f.options.map(([v, l]) => `<option value="${esc(v)}" ${v === f.value ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
+  else input = `<input id="${id}" name="${f.name}" type="${f.type || 'text'}" value="${esc(f.value || '')}" maxlength="${f.max || 120}" ${f.required ? 'required' : ''} autocomplete="off">`;
+  return `<div class="field"><label for="${id}">${esc(f.label)}</label>${input}${f.help ? `<span class="help">${esc(f.help)}</span>` : ''}</div>`;
+}
+function formDialog({ title, fields = [], html = '', after = '', ok = 'Save', okClass = 'primary', onSubmit, onOpen, hideOk = false }) {
+  const dlg = $('#dialog');
+  $('#dialog-title').textContent = title;
+  $('#dialog-body').innerHTML = html + fields.map(f => f.raw ?? field(f)).join('') + after;
+  const okBtn = $('#dialog-ok'); okBtn.textContent = ok; okBtn.className = 'btn ' + okClass; okBtn.hidden = hideOk;
+  $('#dialog-cancel').textContent = hideOk ? 'Close' : 'Cancel';
+  const form = $('#dialog-form');
+  form.onsubmit = async e => {
+    e.preventDefault();
+    const vals = {};
+    for (const [k, v] of new FormData(form).entries()) vals[k] = vals[k] !== undefined ? [].concat(vals[k], v) : v;
+    form.querySelectorAll('input[type=checkbox][name]').forEach(cb => { if (!cb.name.endsWith('[]')) vals[cb.name] = cb.checked; });
+    okBtn.disabled = true;
+    try { const r = await onSubmit?.(vals, form); if (r !== false) dlg.close(); }
+    catch (err) { console.error(err); toast(friendlyError(err), true); }
+    finally { okBtn.disabled = false; }
+  };
+  $('#dialog-cancel').onclick = () => dlg.close();
+  if (!dlg.open) dlg.showModal();
+  onOpen?.(dlg);
+  setTimeout(() => dlg.querySelector('input:not([type=checkbox]):not([type=radio]),textarea,select')?.focus(), 60);
+  return dlg;
+}
+
+/* ================= person editing ================= */
+function addChild(parentId) {
+  formDialog({
+    title: `Add a child to ${P(parentId).name}`, ok: 'Add child',
+    fields: [{ name: 'name', label: 'Full name', required: true, max: 80 },
+             { name: 'note', label: 'Notes (optional)', type: 'textarea', help: 'e.g. year of birth, where they live' }],
+    onSubmit: async v => {
+      const name = clean(v.name); if (!name) return false;
+      const order = Math.max(-1, ...childIds(parentId).map(k => P(k).order ?? 0)) + 1;
+      const data = { name, parentId, order, createdAt: serverTimestamp(), createdBy: S.user.uid, updatedAt: serverTimestamp(), updatedBy: S.user.uid };
+      if (clean(v.note)) data.note = v.note.trim();
+      const nref = await addDoc(collection(db, 'persons'), data);
+      logAct('person.add', nref.id, `Added as a child of ${P(parentId).name}${data.note ? '. Notes: ' + data.note : ''}`, name);
+      toast(`${name} has been added to the family`);
+      S.expanded.add(parentId);
+    }
+  });
+}
+// Grow the tree downwards in time: put a parent above the current first ancestor. That parent becomes
+// the new root (Generation 1) and every generation below shifts down by one, everywhere in the app.
+function addAncestor(rootId) {
+  const r = P(rootId);
+  formDialog({
+    title: `Add a parent of ${r.name}`, ok: 'Add earlier generation', okClass: 'accent',
+    html: `<p class="lead">This adds an <strong>earlier generation</strong> above <strong>${esc(r.name)}</strong>, who is now the first ancestor in the tree.
+      The person you add becomes Generation 1, and every generation below moves down by one (${esc(r.name)} becomes Generation 2).</p>`,
+    fields: [{ name: 'name', label: `Full name of ${r.name.split(' ')[0]}’s father or mother`, required: true, max: 80 },
+             { name: 'note', label: 'Notes (optional)', type: 'textarea', help: 'e.g. where they lived, who remembers them, other children' }],
+    after: `<div class="field check"><input id="f-anc-dead" name="deceased" type="checkbox" checked><label for="f-anc-dead">† This person has passed away</label></div>`,
+    onSubmit: async v => {
+      const name = clean(v.name); if (!name) return false;
+      const nref = doc(collection(db, 'persons'));
+      const data = { name, parentId: null, order: 0, createdAt: serverTimestamp(), createdBy: S.user.uid, updatedAt: serverTimestamp(), updatedBy: S.user.uid };
+      if (clean(v.note)) data.note = v.note.trim();
+      if (v.deceased) data.deceased = true;
+      const b = writeBatch(db);                     // both changes land together, so the tree never splits in two
+      b.set(nref, data);
+      b.update(doc(db, 'persons', rootId), { parentId: nref.id, order: 0, updatedAt: serverTimestamp(), updatedBy: S.user.uid });
+      await b.commit();
+      S.expanded.add(nref.id); S.expanded.add(rootId);
+      logAct('person.ancestor', nref.id, `Added as a parent of ${r.name}, the earlier first ancestor. All generations moved down by one.`, name);
+      toast(`${name} is now the first generation of the family`);
+      setTimeout(() => reveal(nref.id), 500);
+    }
+  });
+}
+function removeTopAncestor(rootId) {
+  const r = P(rootId), child = childIds(rootId)[0];
+  formDialog({
+    title: `Remove ${r.name} from the top?`, ok: 'Remove top ancestor', okClass: 'danger',
+    html: `<p><strong>${esc(r.name)}</strong> is removed and <strong>${esc(P(child).name)}</strong> becomes the first ancestor again. Nobody else is deleted; every generation moves up by one.</p>`,
+    onSubmit: async () => {
+      const b = writeBatch(db);
+      b.update(doc(db, 'persons', child), { parentId: null, updatedAt: serverTimestamp(), updatedBy: S.user.uid });
+      b.delete(doc(db, 'persons', rootId));
+      await b.commit();
+      logAct('person.delete', rootId, `Removed as the top ancestor; ${P(child)?.name || ''} is the first ancestor again`, r.name);
+      closePanel(); toast(`${P(child)?.name || 'The child'} is the first ancestor again`); setTimeout(() => reveal(child), 400);
+    }
+  });
+}
+function editPerson(id) {
+  const p = P(id);
+  const fields = [{ name: 'name', label: 'Full name', value: p.name, required: true, max: 80 },
+                  { name: 'note', label: 'Notes (optional)', type: 'textarea', value: p.note || '' }];
+  let after = '';
+  if (isEditor()) {
+    after = `<div class="field check"><input id="f-deceased" name="deceased" type="checkbox" ${p.deceased ? 'checked' : ''}>
+        <label for="f-deceased">† This person has passed away</label></div>
+      <div class="memorial-fields" id="mem-fields" ${p.deceased ? '' : 'hidden'}>
+        <div class="field-row">${field({ name: 'deathDate', label: 'Date passed away', type: 'date', value: p.deathDate || '' })}
+          ${field({ name: 'burialDate', label: 'Date of burial', type: 'date', value: p.burialDate || '' })}</div>
+        ${field({ name: 'burialPlace', label: 'Place of burial', value: p.burialPlace || '', help: 'e.g. cemetery, village and region' })}
+      </div>`;
+  }
+  formDialog({
+    title: `Edit ${p.name}`, fields, after,
+    onOpen: () => { const cb = $('#f-deceased'); if (cb) cb.onchange = () => { $('#mem-fields').hidden = !cb.checked; }; },
+    onSubmit: async v => {
+      const name = clean(v.name); if (!name) return false;
+      const data = { name, note: (v.note || '').trim(), updatedAt: serverTimestamp(), updatedBy: S.user.uid };
+      if (isEditor()) {
+        if (v.deceased) Object.assign(data, { deceased: true, deathDate: v.deathDate || '', burialDate: v.burialDate || '', burialPlace: clean(v.burialPlace) });
+        else if (p.deceased) Object.assign(data, { deceased: deleteField(), deathDate: deleteField(), burialDate: deleteField(), burialPlace: deleteField() });
+      }
+      await updateDoc(doc(db, 'persons', id), data);
+      const ch = [];
+      if (name !== p.name) ch.push(`Name: "${p.name}" → "${name}"`);
+      if (data.note !== (p.note || '')) ch.push(data.note ? `Notes: "${data.note.slice(0, 160)}"` : 'Notes removed');
+      if (v.deceased && !p.deceased) ch.push(`Marked as passed away${v.deathDate ? ' on ' + v.deathDate : ''}${v.burialPlace ? ', buried at ' + clean(v.burialPlace) : ''}`);
+      else if (v.deceased && (v.deathDate !== (p.deathDate || '') || v.burialDate !== (p.burialDate || '') || clean(v.burialPlace) !== (p.burialPlace || ''))) ch.push('Memorial details updated');
+      else if (isEditor() && !v.deceased && p.deceased) ch.push('Memorial removed (no longer marked as passed away)');
+      if (ch.length) logAct(v.deceased && !p.deceased ? 'person.deceased' : 'person.edit', id, ch.join('; '), name);
+      toast(v.deceased && !p.deceased ? `${name} is now remembered in the tree` : 'Saved');
+    }
+  });
+}
+function deletePerson(id) {
+  const p = P(id), n = descendantsCount(id);
+  formDialog({
+    title: `Delete ${p.name}?`, ok: n ? `Delete ${n + 1} people` : 'Delete', okClass: 'danger',
+    html: `<p>${n ? `This also deletes <strong>${n}</strong> descendant${n === 1 ? '' : 's'} of ${esc(p.name)}.` : `${esc(p.name)} will be removed from the tree.`} This cannot be undone.</p>
+      <p>To record that someone has passed away, use <strong>Edit details</strong> instead.</p>`,
+    onSubmit: async () => {
+      const ids = [id]; const st = [...childIds(id)]; while (st.length) { const c = st.pop(); ids.push(c); st.push(...childIds(c)); }
+      for (let i = 0; i < ids.length; i += 450) { const b = writeBatch(db); ids.slice(i, i + 450).forEach(x => b.delete(doc(db, 'persons', x))); await b.commit(); }
+      logAct('person.delete', id, ids.length > 1 ? `Deleted together with ${ids.length - 1} descendant${ids.length === 2 ? '' : 's'}` : 'Deleted', p.name);
+      const parent = p.parentId; closePanel(); toast(`Deleted ${ids.length} ${ids.length === 1 ? 'person' : 'people'}`);
+      if (parent) setTimeout(() => reveal(parent), 300);
+    }
+  });
+}
+function linkAccount(id) {
+  const p = P(id);
+  formDialog({
+    title: `Link a Google account to ${p.name}`, ok: 'Link account',
+    fields: [{ name: 'email', label: 'Google email address', type: 'email', required: true, help: 'They can then add and edit their own children.' }],
+    onSubmit: async v => {
+      const e = clean(v.email).toLowerCase(); if (!e.includes('@')) return false;
+      await setDoc(doc(db, 'owners', e), { personId: id, personName: p.name, email: e, assignedAt: serverTimestamp() }, { merge: true });
+      await deleteDoc(doc(db, 'claims', e)).catch(() => {});
+      toast(`${e} is now verified as ${p.name}`); logAct('account.link', id, `Linked ${idLabel(e)}`);
+    }
+  });
+}
+
+/* ================= photos (private Google Drive via Apps Script) ================= */
+async function photoApi(body) {
+  if (!PHOTO_API) throw new Error('Photo storage is being connected by the admin. Please try again later.');
+  const idToken = await auth.currentUser.getIdToken();
+  const r = await fetch(PHOTO_API, { method: 'POST', body: JSON.stringify({ ...body, idToken }) });
+  const j = await r.json();
+  if (j.error) throw new Error(j.error);
+  return j;
+}
+function pickPhoto(id) {
+  if (!PHOTO_API) return toast('Photo storage is being connected by the admin. Please try again later.', true);
+  const inp = document.createElement('input'); inp.type = 'file'; inp.accept = 'image/*';
+  inp.onchange = () => inp.files[0] && uploadPhoto(id, inp.files[0]);
+  inp.click();
+}
+async function squareJpeg(file, size, quality) {
+  const bmp = await createImageBitmap(file);
+  const side = Math.min(bmp.width, bmp.height);
+  const c = document.createElement('canvas'); c.width = c.height = size;
+  const ctx = c.getContext('2d'); ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(bmp, (bmp.width - side) / 2, (bmp.height - side) * 0.35, side, side, 0, 0, size, size);
+  return c.toDataURL('image/jpeg', quality);
+}
+async function uploadPhoto(id, file) {
+  try {
+    toast('Uploading photo…');
+    const full = await squareJpeg(file, 1024, 0.86);
+    let thumb = await squareJpeg(file, 160, 0.78);
+    if (thumb.length > 55000) thumb = await squareJpeg(file, 120, 0.6);
+    await photoApi({ action: 'upload', personId: id, personName: P(id).name, data: full.split(',')[1] });
+    await setDoc(doc(db, 'thumbs', id), { img: thumb, updatedAt: serverTimestamp(), updatedBy: S.user.uid });
+    S.fullPhotos.set(id, full);
+    toast(`Photo saved for ${P(id).name}`); logAct('photo.upload', id); burst(id); refreshPanel();
+  } catch (e) { console.error(e); toast(friendlyError(e), true); }
+}
+function removePhoto(id) {
+  formDialog({
+    title: `Remove photo of ${P(id).name}?`, ok: 'Remove photo', okClass: 'danger',
+    html: '<p>The photo moves to the Google Drive bin, where the admin can still restore it for 30 days.</p>',
+    onSubmit: async () => {
+      if (PHOTO_API) await photoApi({ action: 'delete', personId: id });
+      await deleteDoc(doc(db, 'thumbs', id)); S.fullPhotos.delete(id); toast('Photo removed'); logAct('photo.remove', id);
+    }
+  });
+}
+async function loadFullPhoto(id) {
+  if (!PHOTO_API || !S.user || S.fullPhotos.has(id)) return;
+  try {
+    const j = await photoApi({ action: 'get', personId: id });
+    if (!j.data) return;
+    const url = `data:${j.mime || 'image/jpeg'};base64,${j.data}`;
+    S.fullPhotos.set(id, url);
+    if ($('#panel').dataset.id === id) { const a = $('#p-avatar'); if (a) a.innerHTML = `<img src="${url}" alt="">`; }
+  } catch (e) { console.warn('photo', e.message); }
+}
+
+/* ================= claims / help / news ================= */
+function claimPerson(id) {
+  const p = P(id);
+  formDialog({
+    title: `Are you ${p.name}?`, ok: 'Send to admin', okClass: 'accent',
+    html: `<p>The family admin will verify that your Google account (<strong>${esc(S.user.email)}</strong>) belongs to <strong>${esc(p.name)}</strong>. After that you can add and edit your children and their photos.</p>`,
+    fields: [{ name: 'message', label: 'Message to the admin (optional)', type: 'textarea', help: 'e.g. your parents’ names, to help the admin confirm' }],
+    onSubmit: async v => {
+      await setDoc(doc(db, 'claims', S.email), { personId: id, personName: p.name, displayName: S.user.displayName || '', message: (v.message || '').trim().slice(0, 500), createdAt: serverTimestamp() });
+      S.myClaim = { personId: id, personName: p.name }; logAct('claim.request', id, 'Said: this is me');
+      toast('Thank you! Your request was sent to the admin'); renderBanner(); openPanel(id);
+    }
+  });
+}
+function findMyself() {
+  if (!S.user) return signIn();
+  let chosen = null;
+  formDialog({
+    title: 'Find yourself in the family tree', ok: 'Send to admin', okClass: 'accent',
+    html: `<p>Search for <strong>your own name</strong>. The admin will verify you, then you can add and edit your children.</p>
+      <div class="field"><label for="me-q">Your name</label><input id="me-q" type="search" autocomplete="off" placeholder="Type at least 2 letters"></div>
+      <div class="pick-results" id="me-res"></div>`,
+    fields: [{ name: 'message', label: 'Message to the admin (optional)', type: 'textarea', help: 'e.g. your parents’ names, to help the admin confirm' }],
+    onOpen: () => {
+      const q = $('#me-q'), res = $('#me-res');
+      q.oninput = () => {
+        const t = q.value.trim().toLowerCase(); if (t.length < 2) { res.innerHTML = ''; return; }
+        const hits = [...S.persons.values()].filter(p => !p.deceased && p.name.toLowerCase().includes(t)).slice(0, 12);
+        res.innerHTML = hits.length ? hits.map(p => `<button type="button" data-pick="${p.id}" aria-pressed="${chosen === p.id}">${dotHTML(p.id)}
+          <span><strong>${esc(p.name)}</strong><br><span class="help">${P(p.parentId) ? 'Child of ' + esc(P(p.parentId).name) : 'Family root'}</span></span></button>`).join('')
+          : '<p class="empty-note">No match. Ask a family member or the admin to add you first.</p>';
+      };
+      res.onclick = e => { const b = e.target.closest('[data-pick]'); if (!b) return; chosen = b.dataset.pick;
+        res.querySelectorAll('[data-pick]').forEach(x => x.setAttribute('aria-pressed', String(x === b))); };
+    },
+    onSubmit: async v => {
+      if (!chosen) { toast('Please select your name from the list', true); return false; }
+      await setDoc(doc(db, 'claims', S.email), { personId: chosen, personName: P(chosen).name, displayName: S.user.displayName || '', message: (v.message || '').trim().slice(0, 500), createdAt: serverTimestamp() });
+      S.myClaim = { personId: chosen, personName: P(chosen).name }; logAct('claim.request', chosen, 'Said: this is me');
+      toast('Thank you! The admin will verify you soon'); renderBanner(); reveal(chosen);
+    }
+  });
+}
+function offerHelp(id) {
+  const p = P(id);
+  formDialog({
+    title: `Help ${p.name}`, ok: 'Send request', okClass: 'accent',
+    html: `<p>If <strong>${esc(p.name)}</strong> is not comfortable using computers or phones, you can ask the admin for permission to add and edit their children (and photos) for them.</p>`,
+    fields: [{ name: 'reason', label: 'How are you related, and why are you helping?', type: 'textarea', required: true }],
+    onSubmit: async v => {
+      await setDoc(doc(db, 'helpRequests', `${S.email}__${id}`), { helperEmail: S.email, helperName: S.user.displayName || '', helperPersonId: S.myPersonId,
+        personId: id, personName: p.name, reason: (v.reason || '').trim().slice(0, 500), createdAt: serverTimestamp() });
+      toast('Request sent. The admin will review it'); logAct('help.request', id, (v.reason || '').trim());
+    }
+  });
+}
+const REPORT_TYPES = [['birth', 'New baby / birth'], ['marriage', 'Marriage'], ['death', 'Someone passed away'], ['correction', 'Correction to the tree'], ['milestone', 'Achievement or milestone'], ['other', 'Other news']];
+function shareNews(personId = '') {
+  if (!S.user) { toast('Please sign in first to share news'); return signIn(); }
+  const p = personId ? P(personId) : null;
+  formDialog({
+    title: 'Share family news with the admin', ok: 'Send news',
+    html: `<p>Tell the admin about new developments in the family. The admin will update the tree.</p>${p ? `<p><strong>About:</strong> ${esc(p.name)}</p>` : ''}`,
+    fields: [{ name: 'type', label: 'What kind of news?', type: 'select', options: REPORT_TYPES, value: 'birth' },
+             { name: 'message', label: 'Details', type: 'textarea', rows: 5, max: 3000, required: true, help: 'Names, dates, places, and anything else the admin should know' }],
+    onSubmit: async v => {
+      const message = (v.message || '').trim(); if (!message) return false;
+      await addDoc(collection(db, 'reports'), { type: v.type, personId: personId || '', personName: p?.name || '', message,
+        createdByEmail: S.email, createdByName: S.user.displayName || '', status: 'new', createdAt: serverTimestamp() });
+      toast('Thank you! Your news was sent to the admin'); logAct('news.share', personId, `${REPORT_TYPES.find(t => t[0] === v.type)?.[1] || 'News'}: ${message}`);
+    }
+  });
+}
+$('#nav-share').onclick = () => shareNews('');
+
+/* ================= announcements ================= */
+const ANN_TYPES = {
+  wedding: { label: 'Wedding', icon: 'i-ring', color: '#B8141A' },
+  baptism: { label: 'Baptism', icon: 'i-drop', color: '#1F4FB0' },
+  confirmation: { label: 'Confirmation', icon: 'i-dove', color: '#1D6B3A' },
+  birthday: { label: 'Birthday', icon: 'i-cake', color: '#8A3B00' },
+  gathering: { label: 'Family gathering', icon: 'i-people', color: '#4B2E83' },
+  memorial: { label: 'Funeral / Memorial', icon: 'i-candle', color: '#2A2E35' },
+  other: { label: 'Announcement', icon: 'i-news', color: '#3d3a36' },
+};
+const typeOf = t => ANN_TYPES[t] || ANN_TYPES.other;
+const pad = n => String(n).padStart(2, '0');
+const ymd = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const todayStr = () => ymd(new Date());
+function addHours(t, h) { const [H, M] = t.split(':').map(Number); const m = Math.min(23 * 60 + 59, H * 60 + M + h * 60); return `${pad(Math.floor(m / 60))}:${pad(m % 60)}`; }
+function nextDay(s) { const [y, m, d] = s.split('-').map(Number); return ymd(new Date(y, m - 1, d + 1)); }
+const endOf = a => a.endTime || addHours(a.time, 2);
+const compact = s => s.replace(/[-:]/g, '');
+function gcalLink(a) {
+  const dates = a.time ? `${compact(a.date)}T${compact(a.time)}00/${compact(a.date)}T${compact(endOf(a))}00` : `${compact(a.date)}/${compact(nextDay(a.date))}`;
+  const u = new URL('https://calendar.google.com/calendar/render');
+  u.searchParams.set('action', 'TEMPLATE'); u.searchParams.set('text', a.title); u.searchParams.set('dates', dates);
+  u.searchParams.set('details', (a.details || '') + '\n\nAatundu Family Tree'); if (a.location) u.searchParams.set('location', a.location);
+  if (a.time) u.searchParams.set('ctz', TZ);
+  return u.toString();
+}
+function downloadIcs(a) {
+  const e = s => String(s || '').replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\r?\n/g, '\\n');
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+/, '');
+  const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Aatundu//Family Tree//EN', 'CALSCALE:GREGORIAN', 'BEGIN:VEVENT',
+    `UID:${a.id}@aatundu-family-tree`, `DTSTAMP:${stamp}`,
+    a.time ? `DTSTART:${compact(a.date)}T${compact(a.time)}00` : `DTSTART;VALUE=DATE:${compact(a.date)}`,
+    a.time ? `DTEND:${compact(a.date)}T${compact(endOf(a))}00` : `DTEND;VALUE=DATE:${compact(nextDay(a.date))}`,
+    `SUMMARY:${e(a.title)}`, `DESCRIPTION:${e(a.details)}`, a.location ? `LOCATION:${e(a.location)}` : '', 'END:VEVENT', 'END:VCALENDAR'].filter(Boolean);
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([lines.join('\r\n')], { type: 'text/calendar' }));
+  link.download = `${a.title.replace(/[^\w\- ]+/g, '').slice(0, 40) || 'event'}.ics`;
+  document.body.appendChild(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(link.href), 2000);
+}
+let calToken = null, calTokenAt = 0;
+async function calendarToken() {
+  if (calToken && Date.now() - calTokenAt < 45 * 60e3) return calToken;
+  const p = new GoogleAuthProvider();
+  p.addScope('https://www.googleapis.com/auth/calendar.events');
+  p.setCustomParameters({ login_hint: S.user.email });
+  const r = await reauthenticateWithPopup(auth.currentUser, p);
+  calToken = GoogleAuthProvider.credentialFromResult(r)?.accessToken; calTokenAt = Date.now();
+  if (!calToken) throw new Error('Google Calendar permission was not granted.');
+  return calToken;
+}
+async function sendInvites(a) {
+  const emails = [...new Set((a.audienceAll ? S.members.map(m => m.email) : a.audienceEmails).filter(e => e && e !== S.email && !e.startsWith('device:')))];
+  if (!emails.length) { toast('There are no other members with Google accounts to invite by calendar. Everyone still sees the event in the app.', true); return; }
+  toast('Opening Google Calendar permission…');
+  const token = await calendarToken();
+  const body = {
+    summary: a.title, location: a.location || undefined,
+    description: `${a.details || ''}\n\n— ${typeOf(a.type).label} shared via the Aatundu Family Tree`,
+    start: a.time ? { dateTime: `${a.date}T${a.time}:00`, timeZone: TZ } : { date: a.date },
+    end: a.time ? { dateTime: `${a.date}T${endOf(a)}:00`, timeZone: TZ } : { date: nextDay(a.date) },
+    attendees: emails.map(email => ({ email })), guestsCanSeeOtherGuests: true, reminders: { useDefault: true },
+  };
+  const r = await fetch('https://www.googleapis.com/calendar/v3/calendars/primary/events?sendUpdates=all', {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const j = await r.json();
+  if (!r.ok) { if (r.status === 401) calToken = null; throw new Error('Google Calendar: ' + (j.error?.message || r.status)); }
+  await updateDoc(doc(db, 'announcements', a.id), { invitesSentAt: serverTimestamp(), invitesCount: emails.length, calendarLink: j.htmlLink || '' });
+  toast(`Calendar invitations sent to ${emails.length} family member${emails.length === 1 ? '' : 's'}`); logAct('event.invites', '', `${a.title}: ${emails.length} invitation${emails.length === 1 ? '' : 's'}`);
+}
+const memberLabel = m => `${m.displayName || m.personName || m.email}${m.personName && m.displayName ? ` (${m.personName})` : ''}`;
+function newAnnouncement({ preselect = [] } = {}) {
+  const others = S.members.filter(m => m.email !== S.email).sort((a, b) => memberLabel(a).localeCompare(memberLabel(b)));
+  formDialog({
+    title: 'New family announcement', ok: 'Publish announcement',
+    fields: [
+      { name: 'type', label: 'Type of event', type: 'select', value: 'wedding', options: Object.entries(ANN_TYPES).map(([k, v]) => [k, v.label]) },
+      { name: 'title', label: 'Title', required: true, max: 140, help: 'e.g. Wedding of Maria and Johannes' },
+      { raw: `<div class="field-row">${field({ name: 'date', label: 'Date', type: 'date', required: true, value: todayStr() })}${field({ name: 'location', label: 'Place', max: 200 })}</div>` },
+      { raw: `<div class="field-row">${field({ name: 'time', label: 'Start time (optional)', type: 'time' })}${field({ name: 'endTime', label: 'End time (optional)', type: 'time' })}</div>` },
+      { raw: `<div class="field"><label for="f-mapUrl">Map location (optional)</label><div style="display:flex;gap:6px"><input id="f-mapUrl" name="mapUrl" maxlength="300" placeholder="Google Maps link or coordinates" autocomplete="off" style="flex:1"><button type="button" class="btn small" id="geo-btn"><svg class="ico" aria-hidden="true"><use href="#i-target"/></svg>Use my location</button></div><span class="help">Paste a Google Maps link, or press “Use my location” while you are at the place.</span></div>` },
+      { name: 'details', label: 'Details', type: 'textarea', rows: 4, max: 3000 },
+      { name: 'tasks', label: 'Tasks where you need helpers (optional)', type: 'textarea', rows: 3, max: 1500, help: 'One per line, with how many people, e.g. “Cooking – 6” or “Setting up tents – 4”. Relatives can volunteer.' },
+    ],
+    after: `<div class="field"><span class="lbl">Who should see it?</span>
+        <div class="radio-row"><label><input type="radio" name="aud" value="all" ${preselect.length ? '' : 'checked'}> Whole family</label>
+        <label><input type="radio" name="aud" value="some" ${preselect.length ? 'checked' : ''}> Selected members</label></div></div>
+      <div class="field" id="pick-wrap" ${preselect.length ? '' : 'hidden'}><label for="pick-filter">Choose family members (${others.length})</label>
+        <div class="filter-row" style="margin-bottom:6px"><input id="pick-filter" type="search" placeholder="Filter names…" autocomplete="off" style="flex:1;height:38px;border:1px solid #cfd2d8;border-radius:8px;padding:0 10px">
+          <select id="pick-skill" aria-label="Select by skill or availability" style="height:38px;border:1px solid #cfd2d8;border-radius:8px"><option value="">Select by…</option><option value="@help">Available to help</option><option value="@all">Everyone</option><option value="@none">Nobody</option>${[...new Set([...S.profiles.values()].flatMap(d => d.skills || []))].sort().map(k => `<option value="${esc(k)}">Skill: ${esc(k)}</option>`).join('')}</select></div>
+        <div class="member-pick" id="member-pick">${others.length ? others.map(m => `<label data-n="${esc(memberLabel(m).toLowerCase())}" data-pid="${esc(m.personId || '')}"><input type="checkbox" name="who[]" value="${esc(m.email)}" ${preselect.includes(m.email) ? 'checked' : ''}> ${esc(memberLabel(m))}</label>`).join('') : '<p class="empty-note">No other verified members yet.</p>'}</div></div>
+      <div class="field check" ${S.isDevice ? 'hidden' : ''}><input id="f-invite" name="invite" type="checkbox" ${S.isDevice ? '' : 'checked'}><label for="f-invite">Also email Google Calendar invitations (sent from your own Google Calendar)</label></div>`,
+    onOpen: () => {
+      document.querySelectorAll('input[name=aud]').forEach(r => r.onchange = () => { $('#pick-wrap').hidden = document.querySelector('input[name=aud]:checked').value !== 'some'; });
+      $('#pick-skill').onchange = e => { const v = e.target.value; if (!v) return;
+        document.querySelectorAll('#member-pick label').forEach(l => { const d = S.profiles.get(l.dataset.pid) || {}, cb = l.querySelector('input');
+          if (v === '@all') cb.checked = true; else if (v === '@none') cb.checked = false; else if (v === '@help' ? d.availableToHelp : (d.skills || []).includes(v)) cb.checked = true; });
+        e.target.value = ''; };
+      $('#geo-btn').onclick = () => { if (!navigator.geolocation) return toast('Location is not available on this device', true);
+        toast('Finding your location…'); navigator.geolocation.getCurrentPosition(p => { $('#f-mapUrl').value = p.coords.latitude.toFixed(6) + ',' + p.coords.longitude.toFixed(6); toast('Location added'); }, () => toast('Could not get your location. Allow location access and try again.', true), { enableHighAccuracy: true, timeout: 15000 }); };
+      $('#pick-filter').oninput = e => { const t = e.target.value.toLowerCase(); document.querySelectorAll('#member-pick label').forEach(l => l.hidden = !l.dataset.n.includes(t)); };
+    },
+    onSubmit: async v => {
+      const title = clean(v.title); if (!title || !v.date) return false;
+      const all = v.aud !== 'some';
+      const picked = [].concat(v['who[]'] || []);
+      if (!all && !picked.length) { toast('Please choose at least one family member', true); return false; }
+      const data = { type: v.type, title, date: v.date, time: v.time || '', endTime: v.endTime || '', location: clean(v.location), details: (v.details || '').trim(), mapUrl: clean(v.mapUrl).slice(0, 300), tasks: parseTasks(v.tasks),
+        audienceAll: all, audienceEmails: all ? [] : picked, createdByEmail: S.email, createdByName: S.user.displayName || '', createdAt: serverTimestamp() };
+      const ref = await addDoc(collection(db, 'announcements'), data);
+      toast('Announcement published'); logAct('event.create', '', `${title} (${v.date}${data.location ? ', ' + data.location : ''})`);
+      if (v.invite) { try { await sendInvites({ id: ref.id, ...data }); } catch (e) { toast(friendlyError(e), true); } }
+    }
+  });
+}
+const emptyCard = (ico, text, actions = '') => `<div class="empty-card"><svg class="ico" aria-hidden="true"><use href="#${ico}"/></svg><p>${text}</p>${actions}</div>`;
+function renderNews() {
+  const body = $('#news-body');
+  if (!S.user) { body.innerHTML = emptyCard('i-news', 'Family announcements are for verified family members.', `<button class="btn primary" data-n="signin">Sign in</button>`); return; }
+  if (!isMember() && !S.isAdmin) {
+    body.innerHTML = emptyCard('i-me', S.myClaim ? `Thank you! Once the admin verifies you as <strong>${esc(S.myClaim.personName)}</strong>, you will see family announcements here.` :
+      'Announcements are shared with verified family members. First show us who you are in the tree.', S.myClaim ? '' : `<button class="btn accent" data-n="findme">Find myself</button>`) + myReportsHTML();
+    return;
+  }
+  const today = todayStr();
+  let list = [...S.ann.values()];
+  if (S.newsFilter === 'upcoming') list = list.filter(a => a.date >= today).sort((a, b) => a.date.localeCompare(b.date) || (a.time || '').localeCompare(b.time || ''));
+  else if (S.newsFilter === 'past') list = list.filter(a => a.date < today).sort((a, b) => b.date.localeCompare(a.date));
+  else list.sort((a, b) => b.date.localeCompare(a.date));
+  body.innerHTML = `<div class="news-toolbar">
+      <div class="tabs" role="group" aria-label="Show">${[['upcoming', 'Upcoming'], ['past', 'Past'], ['all', 'All']].map(([k, l]) => `<button data-filter="${k}" aria-pressed="${S.newsFilter === k}">${l}</button>`).join('')}</div>
+      <button class="btn primary" data-n="new"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg>New announcement</button></div>
+    ${list.length ? `<div class="cards">${list.map((a, i) => annCard(a, i, today)).join('')}</div>` : emptyCard('i-calendar', S.newsFilter === 'upcoming' ? 'No upcoming family events yet. Be the first to share one!' : 'Nothing here yet.')}
+    ${myReportsHTML()}`;
+}
+function annCard(a, i, today) {
+  const t = typeOf(a.type), [y, m, d] = a.date.split('-');
+  const canManage = a.createdByEmail === S.email || S.isAdmin;
+  const month = new Date(+y, +m - 1, 1).toLocaleDateString(undefined, { month: 'short' });
+  return `<article class="ann${a.date < today ? ' past' : ''}" style="--t:${t.color};animation-delay:${Math.min(i * 60, 400)}ms">
+    <div class="ann-date" aria-hidden="true"><span class="d">${+d}</span><span class="m">${esc(month)}</span><span class="y">${y}</span></div>
+    <div class="ann-body">
+      <span class="ann-type"><svg class="ico" aria-hidden="true"><use href="#${t.icon}"/></svg>${t.label}</span>
+      <h3>${esc(a.title)}</h3>
+      <div class="meta"><span><svg class="ico" aria-hidden="true"><use href="#i-calendar"/></svg>${esc(fmtDate(a.date, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }))}</span>
+        ${a.time ? `<span><svg class="ico" aria-hidden="true"><use href="#i-clock"/></svg>${esc(a.time)}${a.endTime ? '–' + esc(a.endTime) : ''}</span>` : ''}
+        ${a.location || a.mapUrl ? `<span><svg class="ico" aria-hidden="true"><use href="#i-pin"/></svg>${esc(a.location || 'Location')}</span>` : ''}</div>
+      ${a.details ? `<p class="details">${esc(a.details)}</p>` : ''}
+      ${tasksHTML(a)}
+      <p class="foot">Shared by ${esc(a.createdByName || a.createdByEmail)} · ${a.audienceAll ? 'Whole family' : `${a.audienceEmails.length} invited`}${a.invitesSentAt ? ` · <span class="badge green">Invitations sent</span>` : ''}</p>
+      <div class="row">
+        ${mapsLink(a) ? `<a class="btn small" href="${esc(mapsLink(a))}" target="_blank" rel="noopener"><svg class="ico" aria-hidden="true"><use href="#i-pin"/></svg>Map &amp; directions</a>` : ''}
+        <a class="btn small ghost" href="${esc(gcalLink(a))}" target="_blank" rel="noopener"><svg class="ico" aria-hidden="true"><use href="#i-calendar"/></svg>Add to Google Calendar</a>
+        <button class="btn small ghost" data-ics="${a.id}"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>Phone calendar (.ics)</button>
+        ${canManage ? `<button class="btn small primary" data-invite="${a.id}"><svg class="ico" aria-hidden="true"><use href="#i-send"/></svg>${a.invitesSentAt ? 'Send invitations again' : 'Send calendar invitations'}</button>
+          <button class="btn small danger" data-delann="${a.id}"><svg class="ico" aria-hidden="true"><use href="#i-trash"/></svg>Delete</button>` : ''}
+      </div></div></article>`;
+}
+const STATUS = { new: ['New', 'badge'], progress: ['In progress', 'badge navy'], done: ['Done', 'badge green'] };
+function myReportsHTML() {
+  if (!S.myReports.length) return '';
+  return `<h2 class="section-title" style="margin-top:2rem">Your news sent to the admin</h2><div class="admin-list">${
+    [...S.myReports].sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0)).map(r => `<div class="admin-item ${r.status === 'done' ? 'done' : 'new'}">
+      <div class="who">${esc(REPORT_TYPES.find(t => t[0] === r.type)?.[1] || 'News')}${r.personName ? ' · ' + esc(r.personName) : ''} <span class="${STATUS[r.status]?.[1] || 'badge'}">${STATUS[r.status]?.[0] || esc(r.status)}</span></div>
+      <p class="msg">${esc(r.message)}</p></div>`).join('')}</div>`;
+}
+$('#news-body').addEventListener('click', async e => {
+  const t = e.target.closest('button'); if (!t) return;
+  try {
+    if (t.dataset.filter) { S.newsFilter = t.dataset.filter; renderNews(); }
+    else if (t.dataset.n === 'new') newAnnouncement();
+    else if (t.dataset.n === 'signin') signIn();
+    else if (t.dataset.n === 'findme') findMyself();
+    else if (t.dataset.vol) { t.disabled = true; await volunteer(t.dataset.vol, t.dataset.task); }
+    else if (t.dataset.unvol) { t.disabled = true; await unvolunteer(t.dataset.unvol); }
+    else if (t.dataset.ics) downloadIcs(S.ann.get(t.dataset.ics));
+    else if (t.dataset.invite) { t.disabled = true; await sendInvites(S.ann.get(t.dataset.invite)); }
+    else if (t.dataset.delann) {
+      const a = S.ann.get(t.dataset.delann);
+      formDialog({ title: `Delete “${a.title}”?`, ok: 'Delete', okClass: 'danger', html: '<p>The announcement will be removed for everyone. Calendar invitations already sent are not cancelled.</p>',
+        onSubmit: async () => { await deleteDoc(doc(db, 'announcements', a.id)); toast('Announcement deleted'); logAct('event.delete', '', `${a.title} (${a.date})`); } });
+    }
+  } catch (err) { toast(friendlyError(err), true); } finally { t.disabled = false; }
+});
+
+/* ================= admin desk ================= */
+function renderAdmin() {
+  if (!S.isAdmin) { $('#admin-body').innerHTML = emptyCard('i-shield', 'Only the family admin can open this page.'); return; }
+  const openReports = S.reports.filter(r => r.status !== 'done');
+  const tabs = [['requests', `Requests (${S.claims.length + S.helpReqs.length})`], ['news', `Family news (${openReports.length})`], ['elders', `${ELDER} (${nominationsByPerson().length})`], ['members', `Members (${S.members.length})`], ['activity', 'Activity log'], ['settings', 'Settings']];
+  let h = `<div class="news-toolbar"><div class="tabs" role="group" aria-label="Admin sections">${tabs.map(([k, l]) => `<button data-tab="${k}" aria-pressed="${S.adminTab === k}">${l}</button>`).join('')}</div></div>`;
+  if (S.adminTab === 'requests') {
+    h += `<h2 class="section-title">“This is me” requests</h2><div class="admin-list">${S.claims.length ? S.claims.map(x => `
+      <div class="admin-item new"><div class="who">${esc(x.displayName || x.email)} <span class="what">${esc(idLabel(x.email))}</span></div>
+        <div class="what">Says they are <strong>${esc(x.personName)}</strong>${P(x.personId) && P(P(x.personId).parentId) ? ` (child of ${esc(P(P(x.personId).parentId).name)})` : ''}</div>
+        ${x.message ? `<p class="msg">${esc(x.message)}</p>` : ''}
+        <div class="row"><button class="btn small success" data-approve="${esc(x.email)}"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>Verify</button>
+          <button class="btn small ghost" data-view="${esc(x.personId)}">View in tree</button>
+          <button class="btn small danger" data-reject="${esc(x.email)}">Reject</button></div></div>`).join('') : '<p class="empty-note">No pending requests.</p>'}</div>
+      <h2 class="section-title" style="margin-top:1.6rem">Offers to help others</h2><div class="admin-list">${S.helpReqs.length ? S.helpReqs.map(x => `
+      <div class="admin-item new"><div class="who">${esc(x.helperName || x.helperEmail)} <span class="what">${esc(idLabel(x.helperEmail))}${P(x.helperPersonId) ? ' · ' + esc(P(x.helperPersonId).name) : ''}</span></div>
+        <div class="what">Wants to help <strong>${esc(x.personName)}</strong> add and edit their children</div>
+        ${x.reason ? `<p class="msg">${esc(x.reason)}</p>` : ''}
+        <div class="row"><button class="btn small success" data-happrove="${esc(x.id)}"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>Approve</button>
+          <button class="btn small ghost" data-view="${esc(x.personId)}">View in tree</button>
+          <button class="btn small danger" data-hreject="${esc(x.id)}">Reject</button></div></div>`).join('') : '<p class="empty-note">No pending offers.</p>'}</div>`;
+  } else if (S.adminTab === 'news') {
+    const sorted = [...S.reports].sort((a, b) => (a.status === 'done') - (b.status === 'done') || (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
+    h += `<h2 class="section-title">News shared by the family</h2><div class="admin-list">${sorted.length ? sorted.map(r => `
+      <div class="admin-item ${r.status === 'done' ? 'done' : 'new'}">
+        <div class="who">${esc(REPORT_TYPES.find(t => t[0] === r.type)?.[1] || 'News')}${r.personName ? ' · about ' + esc(r.personName) : ''} <span class="${STATUS[r.status]?.[1] || 'badge'}">${STATUS[r.status]?.[0] || esc(r.status)}</span></div>
+        <div class="what">From ${esc(r.createdByName || r.createdByEmail)} (${esc(idLabel(r.createdByEmail))})${r.createdAt ? ' · ' + esc(new Date(r.createdAt.seconds * 1000).toLocaleString()) : ''}</div>
+        <p class="msg">${esc(r.message)}</p>
+        <div class="row">
+          ${r.status === 'new' ? `<button class="btn small ghost" data-rstatus="${r.id}" data-s="progress">Mark in progress</button>` : ''}
+          ${r.status !== 'done' ? `<button class="btn small success" data-rstatus="${r.id}" data-s="done"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>Mark done</button>` : `<button class="btn small ghost" data-rstatus="${r.id}" data-s="new">Reopen</button>`}
+          ${r.personId && P(r.personId) ? `<button class="btn small ghost" data-view="${esc(r.personId)}">Open person</button>` : ''}
+          ${r.createdByEmail?.startsWith('device:') ? '' : `<a class="btn small ghost" href="mailto:${esc(r.createdByEmail)}?subject=${encodeURIComponent('Aatundu Family Tree: your news')}"><svg class="ico" aria-hidden="true"><use href="#i-mail"/></svg>Reply by email</a>`}
+          <button class="btn small danger" data-rdel="${r.id}">Delete</button></div></div>`).join('') : '<p class="empty-note">No news yet.</p>'}</div>`;
+  } else if (S.adminTab === 'activity') {
+    h += adminActivityHTML();
+  } else if (S.adminTab === 'settings') {
+    h += `<h2 class="section-title">App settings</h2>
+      <form id="settings-form" class="admin-item" style="max-width:560px">
+        <div class="field"><label for="set-elder">Name of the family-knowledge keeper role</label>
+          <input id="set-elder" name="elderTitle" maxlength="40" required value="${esc(ELDER)}">
+          <p class="help">Trusted relatives with this role can add and edit details for the whole family. The default is “${ELDER_DEFAULT}”. The new name shows everywhere in the app straight away.</p></div>
+        <div class="row"><button class="btn primary small" type="submit">Save</button>
+          <button class="btn ghost small" type="button" data-resettitle="1">Use “${ELDER_DEFAULT}”</button></div>
+      </form>`;
+  } else if (S.adminTab === 'elders') {
+    h += eldersAdminHTML();
+  } else {
+    const ms = [...S.members].sort((a, b) => memberLabel(a).localeCompare(memberLabel(b)));
+    h += `<h2 class="section-title">Verified family members</h2><p class="lead">To verify someone directly, open their node in the tree and choose “Link Google account”.</p><div class="admin-list">${ms.length ? ms.map(m => `
+      <div class="admin-item"><div class="who">${esc(m.displayName || m.email)} <span class="what">${esc(idLabel(m.email))}</span></div>
+        <div class="what">Verified as <strong>${esc(P(m.personId)?.name || m.personName || '(removed person)')}</strong></div>
+        ${(m.helps || []).length ? `<div class="what">Helping:</div><div class="chips">${m.helps.map(hp => `<span class="chip">${esc(P(hp)?.name || hp)}<button data-unhelp="${esc(m.email)}" data-pid="${esc(hp)}" aria-label="Stop helping ${esc(P(hp)?.name || '')}">×</button></span>`).join('')}</div>` : ''}
+        <div class="row"><button class="btn small ghost" data-view="${esc(m.personId)}">View in tree</button>
+          <button class="btn small ghost" data-actof="${esc(m.email)}"><svg class="ico" aria-hidden="true"><use href="#i-list"/></svg>Activity</button>
+          <button class="btn small danger" data-unlink="${esc(m.email)}">Remove access</button></div></div>`).join('') : '<p class="empty-note">No verified members yet.</p>'}</div>`;
+  }
+  $('#admin-body').innerHTML = h;
+}
+$('#admin-body').addEventListener('click', async e => {
+  const t = e.target.closest('button'); if (!t) return;
+  const d = t.dataset;
+  try {
+    if (d.tab) { S.adminTab = d.tab; renderAdmin(); return; }
+    if (d.resettitle) { $('#set-elder').value = ELDER_DEFAULT; return; }
+    if (d.view) { if (S.persons.has(d.view)) reveal(d.view); return; }
+    if (d.actof) { showAccountActivity(d.actof); return; }
+    t.disabled = true;
+    if (d.approve) {
+      const x = S.claims.find(y => y.email === d.approve);
+      await setDoc(doc(db, 'owners', x.email), { personId: x.personId, personName: x.personName, displayName: x.displayName || '', email: x.email, assignedAt: serverTimestamp() }, { merge: true });
+      await deleteDoc(doc(db, 'claims', x.email)); toast(`${x.displayName || x.email} is now verified`); logAct('claim.approve', x.personId, `Verified ${x.displayName || ''} (${idLabel(x.email)})`, x.personName);
+    } else if (d.reject) { const x = S.claims.find(y => y.email === d.reject); await deleteDoc(doc(db, 'claims', d.reject)); toast('Request rejected'); logAct('claim.reject', x?.personId, `Rejected ${x?.displayName || ''} (${idLabel(d.reject)})`, x?.personName); }
+    else if (d.happrove) {
+      const x = S.helpReqs.find(y => y.id === d.happrove);
+      await updateDoc(doc(db, 'owners', x.helperEmail), { helps: arrayUnion(x.personId) });
+      await deleteDoc(doc(db, 'helpRequests', x.id)); toast(`${x.helperName || x.helperEmail} can now help ${x.personName}`); logAct('help.approve', x.personId, `${x.helperName || idLabel(x.helperEmail)} can now help`, x.personName);
+    } else if (d.hreject) { const x = S.helpReqs.find(y => y.id === d.hreject); await deleteDoc(doc(db, 'helpRequests', d.hreject)); toast('Offer declined'); logAct('help.reject', x?.personId, `Declined ${x?.helperName || idLabel(x?.helperEmail)}`, x?.personName); }
+    else if (d.rstatus) { const r = S.reports.find(y => y.id === d.rstatus); await updateDoc(doc(db, 'reports', d.rstatus), { status: d.s }); logAct('news.status', r?.personId, `Marked as ${STATUS[d.s]?.[0] || d.s}: ${(r?.message || '').slice(0, 120)}`, r?.personName); }
+    else if (d.rdel) { const r = S.reports.find(y => y.id === d.rdel); await deleteDoc(doc(db, 'reports', d.rdel)); toast('Deleted'); logAct('news.delete', r?.personId, `From ${r?.createdByName || ''}: ${(r?.message || '').slice(0, 120)}`, r?.personName); }
+    else if (d.unhelp) { await updateDoc(doc(db, 'owners', d.unhelp), { helps: arrayRemove(d.pid) }); toast('Helper access removed'); logAct('help.revoke', d.pid, `${personName(d.unhelp)} can no longer help`); }
+    else if (d.eapprove) await approveElder(d.eapprove);
+    else if (d.edecline) await declineElder(d.edecline);
+    else if (d.eremove) { const x = S.elders.get(d.eremove); await deleteDoc(doc(db, 'elders', d.eremove)); toast('Role removed'); logAct('elder.remove', x?.personId, '', x?.personName); }
+    else if (d.unlink) { const x = S.members.find(m => m.email === d.unlink); await deleteDoc(doc(db, 'owners', d.unlink)); toast('Access removed'); logAct('account.unlink', x?.personId, `Removed access for ${idLabel(d.unlink)}`, x?.personName); }
+    else if (d.actof) showAccountActivity(d.actof);
+    else if (d.actcsv) actCSV(adminActFiltered(), `aatundu-activity-${ymd(new Date())}.csv`);
+  } catch (err) { toast(friendlyError(err), true); } finally { t.disabled = false; }
+});
+
+/* ================= activity log ================= */
+const ACT = {
+  'person.add': ['Added a person', 'i-plus', 'tree'], 'person.ancestor': ['Added an earlier generation', 'i-up', 'tree'],'person.edit': ['Edited a person', 'i-edit', 'tree'], 'person.deceased': ['Recorded a passing', 'i-candle', 'tree'],
+  'person.delete': ['Deleted from the tree', 'i-trash', 'tree'], 'photo.upload': ['Uploaded a photo', 'i-camera', 'tree'], 'photo.remove': ['Removed a photo', 'i-trash', 'tree'],
+  'profile.save': ['Updated a profile', 'i-user', 'profile'],
+  'claim.request': ['Asked to be verified', 'i-me', 'access'], 'claim.approve': ['Verified a member', 'i-check', 'access'], 'claim.reject': ['Rejected a verification', 'i-close', 'access'],
+  'account.link': ['Linked an account', 'i-link', 'access'], 'account.unlink': ['Removed member access', 'i-close', 'access'],
+  'help.request': ['Offered to help', 'i-help', 'access'], 'help.approve': ['Approved a helper', 'i-check', 'access'], 'help.reject': ['Declined a helper', 'i-close', 'access'], 'help.revoke': ['Removed helper access', 'i-close', 'access'],
+  'elder.recommend': ['Recommended for the role', 'i-people', 'roles'], 'elder.approve': ['Approved for the role', 'i-check', 'roles'],
+  'elder.decline': ['Declined a recommendation', 'i-close', 'roles'], 'elder.remove': ['Removed from the role', 'i-close', 'roles'], 'settings.save': ['Changed app settings', 'i-edit', 'roles'],
+  'news.share': ['Shared family news', 'i-share', 'news'], 'news.status': ['Updated a news item', 'i-edit', 'news'], 'news.delete': ['Deleted a news item', 'i-trash', 'news'],
+  'event.create': ['Published an event', 'i-news', 'events'], 'event.delete': ['Deleted an event', 'i-trash', 'events'], 'event.invites': ['Sent calendar invites', 'i-news', 'events'],
+  'event.volunteer': ['Volunteered for a task', 'i-hand', 'events'], 'event.withdraw': ['Withdrew from a task', 'i-close', 'events'],
+};
+const ACT_GROUPS = [['', 'All activity'], ['tree', 'Family tree & photos'], ['access', 'Verification & access'], ['roles', 'Roles'], ['profile', 'Profiles'], ['news', 'Family news'], ['events', 'Events']];
+const ROLE_LABEL = { admin: 'Admin', get elder() { return ELDER; }, member: 'Member', guest: 'Not yet verified' };
+function logAct(action, pid = '', details = '', name) {
+  if (!S.user) return;
+  const role = S.isAdmin ? 'admin' : S.isElder ? 'elder' : isMember() ? 'member' : 'guest';
+  addDoc(collection(db, 'activity'), {
+    by: S.email, byName: String((S.myPersonId && P(S.myPersonId)?.name) || S.user.displayName || '').slice(0, 120), byPersonId: S.myPersonId || '', role, action,
+    personId: pid || '', personName: String(name ?? (pid && P(pid)?.name) ?? '').slice(0, 120), details: String(details || '').slice(0, 500), at: serverTimestamp()
+  }).catch(e => console.warn('activity log', e.code || e));
+}
+async function fetchActivity(cons, max = 300) {
+  const s = await getDocs(query(collection(db, 'activity'), ...cons, orderBy('at', 'desc'), limit(max)));
+  return s.docs.map(d => ({ id: d.id, ...d.data() }));
+}
+const actTime = a => a.at?.toDate ? a.at.toDate() : new Date();
+function actRowsHTML(list, { showBy = true, empty = 'No activity recorded yet.' } = {}) {
+  if (!list.length) return `<p class="empty-note">${empty}</p>`;
+  let day = '';
+  return `<ol class="act-list">${list.map(a => {
+    const t = actTime(a), d = t.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
+    const [label, icon] = ACT[a.action] || [a.action, 'i-edit'];
+    const head = d !== day ? (day = d, `<li class="act-day">${d}</li>`) : '';
+    return `${head}<li class="act"><span class="act-ic"><svg class="ico" aria-hidden="true"><use href="#${icon}"/></svg></span><div>
+      <div><b>${esc(label)}</b>${a.personName ? ` · ${S.persons.has(a.personId) ? `<button class="linkish" data-view="${esc(a.personId)}">${esc(a.personName)}</button>` : esc(a.personName)}` : ''}</div>
+      ${a.details ? `<div class="act-d">${esc(a.details)}</div>` : ''}
+      <div class="act-m">${t.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}${showBy ? ` · by <strong>${esc(a.byName || idLabel(a.by))}</strong> <span class="badge">${ROLE_LABEL[a.role] || esc(a.role)}</span>` : ''}</div></div></li>`;
+  }).join('')}</ol>`;
+}
+function actCSV(list, fname) {
+  const q = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const rows = [['Date', 'Time', 'Action', 'Person', 'Details', 'Done by', 'Account', 'Role']].concat(list.map(a => { const t = actTime(a);
+    return [ymd(t), t.toLocaleTimeString('en-GB'), ACT[a.action]?.[0] || a.action, a.personName, a.details, a.byName, idLabel(a.by), ROLE_LABEL[a.role] || a.role]; }));
+  const blob = new Blob(['﻿' + rows.map(r => r.map(q).join(',')).join('\r\n')], { type: 'text/csv' });
+  const l = document.createElement('a'); l.href = URL.createObjectURL(blob); l.download = fname; l.click(); setTimeout(() => URL.revokeObjectURL(l.href), 2000);
+}
+function activityDialog(title, intro, loader, opts = {}) {
+  formDialog({ title, hideOk: true, html: `<p class="muted small" style="margin-top:0">${intro}</p><div id="act-dlg"><p class="muted">Loading…</p></div>` });
+  loader().then(list => {
+    const box = $('#act-dlg'); if (!box) return;
+    box.innerHTML = (list.length ? `<div class="row" style="margin-bottom:8px"><button type="button" class="btn small ghost" id="act-dlg-csv"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>Download as spreadsheet (CSV)</button></div>` : '') + actRowsHTML(list, opts);
+    $('#act-dlg-csv')?.addEventListener('click', () => actCSV(list, `aatundu-activity-${ymd(new Date())}.csv`));
+    box.addEventListener('click', e => { const v = e.target.closest('[data-view]'); if (v) { $('#dialog').close(); reveal(v.dataset.view); } });
+  }).catch(e => { console.error(e); const box = $('#act-dlg'); if (box) box.innerHTML = `<p class="empty-note">${esc(friendlyError(e))}</p>`; });
+}
+function showMyActivity() {
+  activityDialog('My activity', 'Everything you have added, changed, requested or approved in the app. Only you and the admin can see this.',
+    () => fetchActivity([where('by', '==', S.email)], 500), { showBy: false, empty: 'Nothing yet. Your additions and changes will appear here.' });
+}
+function showPersonActivity(pid) {
+  const p = P(pid), emails = S.members.filter(m => m.personId === pid).map(m => m.email);
+  activityDialog(`Activity: ${p.name}`, `What ${esc(p.name)} has done in the app${emails.length ? '' : ' (no account is linked to this person yet)'}, and every change made to ${esc(p.name)} by anyone.`, async () => {
+    const [by, about] = await Promise.all([emails.length ? fetchActivity([where('by', 'in', emails.slice(0, 10))], 500) : [], fetchActivity([where('personId', '==', pid)], 300)]);
+    const seen = new Set(); return [...by, ...about].filter(a => !seen.has(a.id) && seen.add(a.id)).sort((a, b) => actTime(b) - actTime(a));
+  });
+}
+function showAccountActivity(email) {
+  activityDialog(`Activity: ${personName(email)}`, `Everything done in the app by ${esc(idLabel(email))}.`, () => fetchActivity([where('by', '==', email)], 500), { showBy: false });
+}
+S.actF = { g: '', who: '', q: '' };
+function adminActivityHTML() {
+  const people = [...new Map(S.activity.map(a => [a.by, a.byName || idLabel(a.by)])).entries()].sort((a, b) => a[1].localeCompare(b[1]));
+  return `<h2 class="section-title">Activity log</h2><p class="lead">Every addition, change, verification and approval in the app, newest first (the latest ${S.activity.length}). Entries cannot be edited or deleted.</p>
+    <div class="act-filters"><select id="act-g" aria-label="Kind of activity">${ACT_GROUPS.map(([k, l]) => `<option value="${k}" ${S.actF.g === k ? 'selected' : ''}>${l}</option>`).join('')}</select>
+      <select id="act-who" aria-label="Done by"><option value="">Everyone</option><option value="${esc(S.email)}" ${S.actF.who === S.email ? 'selected' : ''}>Me (admin)</option>${people.filter(([e]) => e !== S.email).map(([e, n]) => `<option value="${esc(e)}" ${S.actF.who === e ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select>
+      <input id="act-q" type="search" placeholder="Search names or details" value="${esc(S.actF.q)}" aria-label="Search activity">
+      <button class="btn small ghost" data-actcsv="1"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>CSV</button></div>
+    <div id="act-list">${actRowsHTML(adminActFiltered())}</div>`;
+}
+function adminActFiltered() {
+  const { g, who, q } = S.actF, s = q.toLowerCase();
+  return S.activity.filter(a => (!g || ACT[a.action]?.[2] === g) && (!who || a.by === who) && (!s || [a.personName, a.details, a.byName, ACT[a.action]?.[0]].join(' ').toLowerCase().includes(s)));
+}
+$('#admin-body').addEventListener('input', e => {
+  if (!['act-g', 'act-who', 'act-q'].includes(e.target.id)) return;
+  S.actF = { g: $('#act-g').value, who: $('#act-who').value, q: $('#act-q').value };
+  $('#act-list').innerHTML = actRowsHTML(adminActFiltered());
+});
+
+/* ================= Onkungulu Yezimo (family-knowledge keepers) ================= */
+const isElderPerson = pid => [...S.elders.values()].some(e => e.personId === pid);
+const myNomination = pid => S.myNoms.find(n => n.personId === pid);
+function nominationsByPerson() {
+  const g = new Map();
+  for (const n of S.noms) { if (!g.has(n.personId)) g.set(n.personId, []); g.get(n.personId).push(n); }
+  return [...g.entries()].filter(([pid]) => !isElderPerson(pid)).sort((a, b) => b[1].length - a[1].length);
+}
+function recommendElder(id) {
+  const p = P(id);
+  formDialog({
+    title: `Recommend ${p.name} as ${ELDER}`, ok: 'Send recommendation',
+    html: `<p class="lead"><strong>${ELDER}</strong> are relatives who know the family very well. Once the admin approves them, they can add and correct names, children, deaths and profiles for the whole family, with young relatives helping them on the phone or computer if needed.</p>`,
+    fields: [{ name: 'reason', label: `Why should ${p.name.split(' ')[0]} be ${ELDER}?`, type: 'textarea', rows: 4, max: 1000, required: true, help: 'e.g. knows all the branches and elders, keeps track of births and funerals' }],
+    onSubmit: async v => {
+      const reason = String(v.reason || '').trim(); if (!reason) return false;
+      await setDoc(doc(db, 'elderNominations', `${S.email}__${id}`), { personId: id, personName: p.name, reason, byEmail: S.email, byName: S.user.displayName || '', byPersonId: S.myPersonId || '', createdAt: serverTimestamp() });
+      toast(`Thank you! Your recommendation of ${p.name} was sent to the admin`); logAct('elder.recommend', id, reason);
+    }
+  });
+}
+async function approveElder(pid) {
+  const em = ownerEmailOf(pid), p = P(pid);
+  if (!em) return toast(`${p?.name || 'This person'} must sign in and be verified first (or link their Google account).`, true);
+  await setDoc(doc(db, 'elders', em), { personId: pid, personName: p?.name || '', approvedAt: serverTimestamp() });
+  await Promise.all(S.noms.filter(n => n.personId === pid).map(n => deleteDoc(doc(db, 'elderNominations', n.id))));
+  toast(`${p?.name || em} is now ${ELDER}`); logAct('elder.approve', pid);
+}
+async function declineElder(pid) {
+  await Promise.all(S.noms.filter(n => n.personId === pid).map(n => deleteDoc(doc(db, 'elderNominations', n.id))));
+  toast('Recommendation declined'); logAct('elder.decline', pid);
+}
+function eldersAdminHTML() {
+  const groups = nominationsByPerson();
+  const list = [...S.elders.entries()].sort((a, b) => (a[1].personName || '').localeCompare(b[1].personName || ''));
+  return `<p class="lead">${ELDER} can add and edit any person (names, children, deaths and burials), profiles and photos. Only you can delete people, verify members and approve ${ELDER}.</p>
+    <h2 class="section-title">Recommendations</h2><div class="admin-list">${groups.length ? groups.map(([pid, ns]) => {
+      const em = ownerEmailOf(pid);
+      return `<div class="admin-item new"><div class="who">${esc(P(pid)?.name || ns[0].personName)} <span class="badge">${ns.length} recommendation${ns.length === 1 ? '' : 's'}</span></div>
+        <div class="what">${em ? `Verified account: ${esc(idLabel(em))}` : '<strong>Not verified yet</strong>: they need to sign in and be verified (or use “Link Google account” on their node) before you can approve.'}</div>
+        ${ns.map(n => `<p class="msg"><strong>${esc(n.byName || n.byEmail)}</strong>${P(n.byPersonId) ? ` (${esc(P(n.byPersonId).name)})` : ''}: ${esc(n.reason)}</p>`).join('')}
+        <div class="row"><button class="btn small success" data-eapprove="${esc(pid)}" ${em ? '' : 'disabled'}><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>Approve as ${ELDER}</button>
+          <button class="btn small ghost" data-view="${esc(pid)}">View in tree</button>
+          <button class="btn small danger" data-edecline="${esc(pid)}">Decline</button></div></div>`;
+    }).join('') : '<p class="empty-note">No recommendations waiting.</p>'}</div>
+    <h2 class="section-title" style="margin-top:1.6rem">Current ${ELDER} (${list.length})</h2><div class="admin-list">${list.length ? list.map(([em, e]) => `
+      <div class="admin-item"><div class="who">${esc(P(e.personId)?.name || e.personName)} <span class="what">${esc(idLabel(em))}</span></div>
+        <div class="row"><button class="btn small ghost" data-view="${esc(e.personId)}">View in tree</button>
+          <button class="btn small danger" data-eremove="${esc(em)}">Remove role</button></div></div>`).join('') : '<p class="empty-note">Nobody yet.</p>'}</div>`;
+}
+function eldersCardHTML() {
+  const list = [...S.elders.values()].filter(e => S.persons.has(e.personId));
+  return `<div class="chart"><h3>${ELDER}</h3><p class="cap">Relatives who know the family well and keep the tree accurate</p>
+    ${list.length ? `<div class="kids">${list.map(e => `<button class="kid" data-elder-open="${esc(e.personId)}">${dotHTML(e.personId)}<span class="nm">${esc(P(e.personId).name)}</span></button>`).join('')}</div>`
+      : `<p class="empty-chart">Nobody yet. Know someone who knows the family very well? Open their name in the tree and choose “Recommend as ${esc(ELDER)}”.</p>`}</div>`;
+}
+
+/* ================= views & badges ================= */
+/* ================= profiles (self-shared, members only) ================= */
+const THIS_YEAR = new Date().getFullYear();
+const EMPLOYMENT = [['', 'Not shared'], ['employed', 'Employed'], ['self', 'Self-employed / business'], ['unemployed', 'Unemployed'], ['student', 'Student / learner'], ['retired', 'Retired / pensioner'], ['home', 'Home-maker / carer'], ['other', 'Other']];
+const PROFESSIONS = ['Engineer', 'Doctor', 'Nurse', 'Pharmacist', 'Teacher / lecturer', 'Lawyer', 'Accountant / finance', 'IT / software', 'Police / military', 'Pastor / church', 'Farmer', 'Artisan / trades', 'Business owner', 'Civil servant', 'Driver', 'Other'];
+const EDUCATION = [['', 'Not shared'], ['primary', 'Primary school'], ['secondary', 'Secondary school'], ['certificate', 'Certificate / diploma'], ['degree', 'Degree'], ['postgrad', 'Postgraduate']];
+const SKILLS = ['Plumbing', 'Building / bricklaying', 'Welding', 'Electrical', 'Carpentry', 'Mechanic', 'Painting', 'Tiling', 'Roofing', 'Tailoring / sewing', 'Hairdressing', 'Cooking / catering', 'Baking', 'Driving', 'Photography', 'Music / DJ', 'Computers / IT', 'Phone repair', 'Bookkeeping', 'Tutoring', 'First aid / nursing', 'Crop farming', 'Livestock', 'Sales', 'Event planning', 'Cleaning', 'Gardening', 'Security'];
+const HELP = ['Household chores', 'Childcare', 'Elder care', 'Cooking for events', 'Transport / lifts', 'Building & repairs', 'Event set-up', 'Farming / cattle', 'Homework help', 'Errands', 'Prayer & counselling'];
+const BUSINESS = ['Pharmacy', 'Shop / retail', 'Salon / barber', 'Restaurant / bar', 'Transport / taxi', 'Construction', 'Farm', 'Clinic / health', 'Accommodation', 'Services', 'Other'];
+const AGE_GROUPS = [['child', 'Children', '0–14', a => a < 15, '#4f6d8f'], ['youth', 'Youth', '15–35', a => a >= 15 && a <= 35, '#a4480e'], ['adult', 'Adults', '36–59', a => a >= 36 && a <= 59, '#e0962e'], ['elder', 'Elders', '60+', a => a >= 60, '#8a1e3c']];
+const prof = id => S.profiles.get(id) || null;
+const ageOf = id => { const y = prof(id)?.birthYear; return y ? THIS_YEAR - y : null; };
+const ageGroup = id => { const a = ageOf(id); if (a == null) return null; return AGE_GROUPS.find(g => g[3](a))?.[0] || null; };
+const empLabel = v => EMPLOYMENT.find(e => e[0] === v)?.[1] || '';
+const eduLabel = v => EDUCATION.find(e => e[0] === v)?.[1] || '';
+const telHref = n => 'tel:' + String(n).replace(/[^\d+]/g, '');
+const waHref = n => { let d = String(n).replace(/\D/g, ''); if (d.startsWith('0')) d = '264' + d.slice(1); return 'https://wa.me/' + d; };
+const ownerEmailOf = pid => S.members.find(m => m.personId === pid)?.email || null;
+
+function checkGrid(name, options, selected = []) {
+  return `<div class="check-grid">${options.map(o => `<label><input type="checkbox" name="${name}[]" value="${esc(o)}" ${selected.includes(o) ? 'checked' : ''}> ${esc(o)}</label>`).join('')}</div>`;
+}
+function editProfile(id) {
+  const p = P(id), d = prof(id) || {};
+  const extraSkills = (d.skills || []).filter(s => !SKILLS.includes(s)).join(', ');
+  const self = S.myPersonId === id;
+  formDialog({
+    title: self ? 'Your profile' : `Profile of ${p.name}`, ok: 'Save profile',
+    html: `<p class="lead">Shared only with verified Aatundu family members, so relatives can find help, skills and opportunities. Fill in only what you are comfortable sharing.</p>`,
+    after: `
+      <fieldset class="fs"><legend>About</legend>
+        <div class="field-row">${field({ name: 'birthYear', label: 'Year of birth', type: 'number', value: d.birthYear || '' })}
+          ${field({ name: 'gender', label: 'Gender', type: 'select', value: d.gender || '', options: [['', 'Not shared'], ['female', 'Female'], ['male', 'Male']] })}</div>
+        ${field({ name: 'location', label: 'Where do you live?', value: d.location || '', help: 'Town or village, region, e.g. Oshakati, Oshana' })}
+        ${field({ name: 'about', label: 'A few words about yourself', type: 'textarea', value: d.about || '', max: 1000 })}
+      </fieldset>
+      <fieldset class="fs"><legend>Contact (members only)</legend>
+        <div class="field-row">${field({ name: 'phone', label: 'Phone', type: 'tel', value: d.phone || '' })}${field({ name: 'whatsapp', label: 'WhatsApp', type: 'tel', value: d.whatsapp || '' })}</div>
+        ${field({ name: 'email', label: 'Email', type: 'email', value: d.email || '' })}
+      </fieldset>
+      <fieldset class="fs"><legend>Work &amp; education</legend>
+        <div class="field-row">${field({ name: 'employment', label: 'Work status', type: 'select', value: d.employment || '', options: EMPLOYMENT })}
+          ${field({ name: 'profession', label: 'Profession', type: 'select', value: d.profession || '', options: [['', 'Not shared'], ...PROFESSIONS.map(x => [x, x])] })}</div>
+        <div class="field-row">${field({ name: 'occupation', label: 'Job title / what you do', value: d.occupation || '', help: 'e.g. Civil engineer at NamWater' })}
+          ${field({ name: 'education', label: 'Highest education', type: 'select', value: d.education || '', options: EDUCATION })}</div>
+        <div class="field check"><input id="f-seek" name="seekingJob" type="checkbox" ${d.seekingJob ? 'checked' : ''}><label for="f-seek">I am looking for a job or work opportunities</label></div>
+        ${field({ name: 'jobInterests', label: 'What kind of work?', value: d.jobInterests || '', max: 500 })}
+      </fieldset>
+      <fieldset class="fs"><legend>Skills</legend>
+        ${checkGrid('skills', SKILLS, d.skills || [])}
+        ${field({ name: 'otherSkills', label: 'Other skills', value: extraSkills, help: 'Separate with commas' })}
+      </fieldset>
+      <fieldset class="fs"><legend>Helping the family</legend>
+        <div class="field check"><input id="f-help" name="availableToHelp" type="checkbox" ${d.availableToHelp ? 'checked' : ''}><label for="f-help">I am available to help family members</label></div>
+        ${checkGrid('helpWith', HELP, d.helpWith || [])}
+      </fieldset>
+      <fieldset class="fs"><legend>Business</legend>
+        <div class="field-row">${field({ name: 'businessName', label: 'Business name', value: d.businessName || '' })}
+          ${field({ name: 'businessType', label: 'Type', type: 'select', value: d.businessType || '', options: [['', 'None'], ...BUSINESS.map(x => [x, x])] })}</div>
+        ${field({ name: 'businessLocation', label: 'Business location', value: d.businessLocation || '' })}
+        ${field({ name: 'businessInfo', label: 'What do you offer?', type: 'textarea', value: d.businessInfo || '', max: 500 })}
+      </fieldset>`,
+    onSubmit: async v => {
+      const list = k => [].concat(v[k + '[]'] || []);
+      const skills = [...new Set([...list('skills'), ...String(v.otherSkills || '').split(',').map(clean).filter(Boolean)])].slice(0, 30);
+      const by = parseInt(v.birthYear, 10);
+      const data = { updatedAt: serverTimestamp(), updatedBy: S.user.uid, skills, helpWith: list('helpWith').slice(0, 20), seekingJob: !!v.seekingJob, availableToHelp: !!v.availableToHelp };
+      if (by > 1900 && by <= THIS_YEAR) data.birthYear = by;
+      for (const k of ['gender', 'location', 'phone', 'whatsapp', 'email', 'occupation', 'profession', 'employment', 'education', 'jobInterests', 'businessName', 'businessType', 'businessLocation']) { const x = clean(v[k]).slice(0, 200); if (x) data[k] = x; }
+      for (const k of ['about', 'businessInfo']) { const x = String(v[k] || '').trim().slice(0, k === 'about' ? 1000 : 500); if (x) data[k] = x; }
+      await setDoc(doc(db, 'profiles', id), data);
+      toast('Profile saved. Thank you for sharing!'); logAct('profile.save', id, id === S.myPersonId ? 'Own profile' : `Profile of ${P(id).name}`);
+    }
+  });
+}
+function profileSectionHTML(id) {
+  const d = prof(id);
+  if (!canSeePhotos()) return '';
+  const rows = [];
+  const add = (k, v) => { if (v) rows.push(`<dt>${k}</dt><dd>${v}</dd>`); };
+  if (d) {
+    const a = ageOf(id);
+    add('Age', a != null && !isDead(id) ? `${a} (born ${d.birthYear})` : d.birthYear ? `Born ${d.birthYear}` : '');
+    add('Lives in', esc(d.location || ''));
+    add('Work', esc([empLabel(d.employment), d.occupation].filter(Boolean).join(' · ')));
+    add('Profession', esc(d.profession || ''));
+    add('Education', esc(eduLabel(d.education)));
+    if (d.seekingJob) add('Looking for', `<span class="chip pink">Looking for work</span> ${esc(d.jobInterests || '')}`);
+    if ((d.skills || []).length) add('Skills', `<span class="chips">${d.skills.map(s => `<span class="chip">${esc(s)}</span>`).join('')}</span>`);
+    if (d.availableToHelp) add('Can help with', `<span class="chips"><span class="chip green">Available to help</span>${(d.helpWith || []).map(s => `<span class="chip">${esc(s)}</span>`).join('')}</span>`);
+    if (d.businessName || d.businessType) add('Business', esc([d.businessName, d.businessType, d.businessLocation].filter(Boolean).join(' · ')) + (d.businessInfo ? `<br><span class="muted">${esc(d.businessInfo)}</span>` : ''));
+    add('About', d.about ? `<span style="white-space:pre-wrap">${esc(d.about)}</span>` : '');
+  }
+  const contacts = chatButton(id) + (d ? contactButtons(d) : '');
+  return `<section class="p-section"><h3>Profile</h3>${rows.length ? `<dl class="facts">${rows.join('')}</dl>` : `<p class="empty-note">${canPhoto(id) ? 'No profile shared yet. Add skills, work and contact details so relatives can find each other.' : 'No profile shared yet.'}</p>`}
+    ${contacts ? `<div class="actions" style="margin-top:10px">${contacts}</div>` : ''}
+    ${canPhoto(id) ? `<div class="actions" style="margin-top:10px">${btn('profile', 'primary small', 'i-user', d ? 'Edit profile' : 'Add profile')}</div>` : ''}</section>`;
+}
+function contactButtons(d) {
+  let h = '';
+  if (d.phone) h += `<a class="btn small" href="${telHref(d.phone)}"><svg class="ico" aria-hidden="true"><use href="#i-phone"/></svg>Call</a>`;
+  if (d.whatsapp) h += `<a class="btn small" href="${waHref(d.whatsapp)}" target="_blank" rel="noopener"><svg class="ico" aria-hidden="true"><use href="#i-chat"/></svg>WhatsApp</a>`;
+  if (d.email) h += `<a class="btn small" href="mailto:${esc(d.email)}"><svg class="ico" aria-hidden="true"><use href="#i-mail"/></svg>Email</a>`;
+  return h;
+}
+
+/* ================= dashboard ================= */
+function living() { return [...S.persons.values()].filter(p => !p.deceased); }
+function tally(ids, fn) { const m = new Map(); for (const id of ids) for (const k of [].concat(fn(id) || [])) if (k) m.set(k, (m.get(k) || 0) + 1); return [...m.entries()].sort((a, b) => b[1] - a[1]); }
+function barsHTML(rows, { filter, max = 8, color } = {}) {
+  if (!rows.length) return '<p class="empty-chart">Nothing shared yet.</p>';
+  const top = Math.max(...rows.map(r => r[1]));
+  return `<div class="bars">${rows.slice(0, max).map(([k, n, label]) => {
+    const inner = `<span class="bl">${esc(label || k)}</span><span class="track"><span class="fill" data-w="${Math.round(n / top * 100)}" style="--c:${color || 'var(--accent)'}"></span></span><span class="n">${n}</span>`;
+    return filter ? `<button class="bar" data-f="${esc(filter)}" data-v="${esc(k)}" title="Show these people">${inner}</button>` : `<div class="bar">${inner}</div>`;
+  }).join('')}</div>`;
+}
+function colsHTML(rows, filter) {
+  const top = Math.max(1, ...rows.map(r => r[1]));
+  return `<div class="cols">${rows.map(([k, n, label, sub, c]) => `<${filter ? `button data-f="${filter}" data-v="${k}"` : 'div'} class="col"><span class="cn">${n}</span><span class="cfill" data-h="${Math.round(n / top * 100)}" style="--c:${c || 'var(--accent)'}"></span><span class="cl">${esc(label)}${sub ? `<br>${esc(sub)}` : ''}</span></${filter ? 'button' : 'div'}>`).join('')}</div>`;
+}
+function kpi(icon, v, l, s = '', cls = '', filter = '') {
+  return `<${filter ? `button data-f="${filter}" data-v="1"` : 'div'} class="kpi ${cls}"><svg class="ico" aria-hidden="true"><use href="#${icon}"/></svg><span class="v" data-n="${v}">0</span><span class="l">${l}</span>${s ? `<span class="s">${s}</span>` : ''}</${filter ? 'button' : 'div'}>`;
+}
+function renderDashboard() {
+  if (!S.rootId) return;
+  const st = S.stats || {}, live = living(), liveIds = live.map(p => p.id);
+  const members = canSeePhotos();
+  const withProf = liveIds.filter(id => prof(id));
+  const known = liveIds.filter(id => ageOf(id) != null);
+  const ag = Object.fromEntries(AGE_GROUPS.map(g => [g[0], known.filter(id => ageGroup(id) === g[0]).length]));
+  const count = f => withProf.filter(id => f(prof(id))).length;
+  let k = kpi('i-people', S.persons.size, 'People in the tree') + kpi('i-layers', (st.maxGen ?? 0) + 1, 'Generations') + kpi('i-candle', st.memory || 0, 'In loving memory', '', 'mem');
+  if (members) {
+    k += kpi('i-user', withProf.length, 'Profiles shared', `${live.length ? Math.round(withProf.length / live.length * 100) : 0}% of living relatives`, '', 'all')
+      + kpi('i-chart', ag.youth, 'Young people', 'aged 15–35', 'gold', 'age:youth')
+      + kpi('i-briefcase', count(d => d.employment === 'unemployed'), 'Unemployed', '', 'warn', 'emp:unemployed')
+      + kpi('i-search', count(d => d.seekingJob), 'Looking for work', '', 'warn', 'flag:seeking')
+      + kpi('i-hand', count(d => d.availableToHelp), 'Available to help', '', '', 'flag:help')
+      + kpi('i-tool', count(d => (d.skills || []).length), 'With skills listed', '', '', 'flag:skills')
+      + kpi('i-store', count(d => d.businessName || d.businessType), 'Businesses', '', 'gold', 'flag:business');
+  }
+  $('#share-glance').hidden = !members;
+  $('#kpis').innerHTML = k;
+  const gens = Array.from({ length: (st.maxGen ?? 0) + 1 }, (_, g) => [String(g), 0, `Gen ${g + 1}`, '', genColor(g)]);
+  for (const [id, g] of S.depth) gens[g] && gens[g][1]++;
+  let c = `<div class="chart"><h3>People per generation</h3><p class="cap">From the family tree</p>${colsHTML(gens)}</div>`;
+  if (members) {
+    c += `<div class="chart"><h3>Age groups</h3><p class="cap">${known.length} of ${live.length} living relatives shared their year of birth</p>${colsHTML(AGE_GROUPS.map(g => [g[0], ag[g[0]], g[1], g[2], g[4]]), 'age')}</div>`;
+    c += `<div class="chart"><h3>Work status</h3><p class="cap">Tap a bar to see who</p>${barsHTML(tally(withProf, id => prof(id).employment).map(([kk, n]) => [kk, n, empLabel(kk)]), { filter: 'emp' })}</div>`;
+    c += `<div class="chart"><h3>Skills in the family</h3><p class="cap">Who to call for a plumber, builder, welder…</p>${barsHTML(tally(withProf, id => prof(id).skills), { filter: 'skill', max: 10, color: '#e0962e' })}</div>`;
+    c += `<div class="chart"><h3>Professions</h3><p class="cap">Engineers, doctors, teachers and more</p>${barsHTML(tally(withProf, id => prof(id).profession), { filter: 'profession', max: 10, color: '#4f6d8f' })}</div>`;
+    c += `<div class="chart"><h3>Help on offer</h3><p class="cap">Relatives available to help with…</p>${barsHTML(tally(withProf.filter(id => prof(id).availableToHelp), id => prof(id).helpWith), { filter: 'help', max: 8, color: '#a4480e' })}</div>`;
+    c += `<div class="chart"><h3>Businesses</h3><p class="cap">Family-owned businesses by type</p>${barsHTML(tally(withProf, id => prof(id).businessType), { filter: 'btype', max: 8, color: '#8a1e3c' })}</div>`;
+    c += eldersCardHTML();
+    c += `<div class="chart"><h3>Where the family lives</h3><p class="cap">Top places</p>${barsHTML(tally(withProf, id => clean(prof(id).location).split(',')[0]), { filter: 'loc', max: 8, color: '#3d3a36' })}</div>`;
+    $('#dash-note').textContent = withProf.length < 20 ? 'The more relatives share their profile, the more useful these numbers become.' : '';
+  } else {
+    c += `<div class="chart"><h3>Family statistics</h3><p class="cap">Ages, work, skills, professions and businesses</p><p class="empty-chart">Sign in and get verified as a family member to see who can help, who is looking for work, and the skills in the family.</p>${S.user ? '' : '<button class="btn primary small" data-b="signin">Sign in</button>'}</div>`;
+    $('#dash-note').textContent = '';
+  }
+  $('#charts').innerHTML = c;
+  renderOnline();
+  // visual effects: count up, grow bars
+  document.querySelectorAll('#kpis .v').forEach(el => countUp(el, +el.dataset.n));
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    document.querySelectorAll('#charts .fill').forEach((el, i) => setTimeout(() => el.style.width = el.dataset.w + '%', i * 30));
+    document.querySelectorAll('#charts .cfill').forEach((el, i) => setTimeout(() => el.style.height = Math.max(2, el.dataset.h) + '%', i * 60));
+  }));
+}
+function applyDashFilter(f, v) {
+  S.pf = { q: '', skill: '', profession: '', emp: '', age: '', help: '', btype: '', loc: '', flags: new Set() };
+  const [kind, val] = f.includes(':') ? f.split(':') : [f, v];
+  if (kind === 'flag') S.pf.flags.add(val);
+  else if (kind !== 'all') S.pf[kind] = val;
+  setView('people');
+}
+$('#view-tree').addEventListener('click', e => {
+  const b = e.target.closest('[data-f]'); if (b) return applyDashFilter(b.dataset.f, b.dataset.v);
+  const eo = e.target.closest('[data-elder-open]'); if (eo) return reveal(eo.dataset.elderOpen);
+  if (e.target.closest('#charts [data-b=signin]')) signIn();
+});
+
+/* ================= "Family at a glance" picture (PNG for WhatsApp groups) ================= */
+const loadImg = src => new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = src; });
+function rrect(x, ctx, X, Y, W, H, r) { ctx.beginPath(); ctx.roundRect(X, Y, W, H, r); x && (ctx.fillStyle = x, ctx.fill()); }
+// slanted zebra stripes across a rectangle (ivory on ink), alpha = stripe opacity
+function zebraBand(c, X, Y, W, H, alpha) {
+  c.save(); c.beginPath(); c.rect(X, Y, W, H); c.clip(); c.globalAlpha = alpha; c.fillStyle = '#fbf6ec';
+  for (let x = X - H; x < X + W + H; x += 34) { c.beginPath(); c.moveTo(x, Y + H); c.bezierCurveTo(x + H * .3, Y + H * .6, x + H * .2, Y + H * .3, x + H * .55, Y); c.lineTo(x + H * .55 + 15, Y); c.bezierCurveTo(x + H * .2 + 15, Y + H * .3, x + H * .3 + 15, Y + H * .6, x + 15, Y + H); c.fill(); }
+  c.restore();
+}
+async function glanceCanvas() {
+  await Promise.all(['400', '500', '700', '800'].map(w => document.fonts.load(`${w} 40px Inter`).catch(() => {})));
+  const [logo, qr] = await Promise.all([loadImg('icons/icon-192.png'), loadImg('guide/aatundu-qr.png').catch(() => null)]);
+  const W = 1080, H = 1350, M = 70, cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+  const c = cv.getContext('2d'), F = (w, s) => `${w} ${s}px Inter, system-ui, sans-serif`, GREEN = '#a4480e', INK = '#16181d', GREY = '#5b6070';
+  const live = living().map(p => p.id), withProf = live.filter(id => prof(id)), count = f => withProf.filter(id => f(prof(id))).length;
+  const st = S.stats || {}, today = todayStr();
+  c.fillStyle = '#fdf9f2'; c.fillRect(0, 0, W, H);
+  c.fillStyle = '#141210'; c.fillRect(0, 0, W, 22); zebraBand(c, 0, 0, W, 22, 1);
+  // header
+  c.drawImage(logo, M, 52, 84, 84);
+  c.fillStyle = INK; c.font = F(800, 25); c.letterSpacing = '5px'; c.fillText('AATUNDU', M + 104, 88); c.letterSpacing = '0px';
+  c.fillStyle = GREY; c.font = F(500, 22); c.fillText('Family Tree · Family Network', M + 104, 120);
+  c.fillStyle = INK; c.font = F(800, 72); c.fillText('Family at a glance', M, 236);
+  c.fillStyle = GREEN; c.font = F(600, 30);
+  c.fillText(new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }), M, 284);
+  // KPI tiles
+  const tiles = [[S.persons.size, 'People in the tree', '#fbf1e4', GREEN], [(st.maxGen ?? 0) + 1, 'Generations', '#fbf1e4', GREEN],
+    [withProf.length, 'Profiles shared', '#fbf1e4', GREEN], [count(d => d.seekingJob), 'Looking for work', '#fdf1e7', '#b4561b'],
+    [count(d => d.availableToHelp), 'Available to help', '#eaf0f6', '#1f4e79'], [count(d => d.businessName || d.businessType), 'Businesses', '#fbf6e9', '#a07510']];
+  const tw = (W - 2 * M - 40) / 3, th = 150;
+  tiles.forEach(([v, l, bg, fg], i) => {
+    const x = M + (i % 3) * (tw + 20), y = 320 + Math.floor(i / 3) * (th + 20);
+    rrect(bg, c, x, y, tw, th, 24);
+    c.fillStyle = fg; c.font = F(800, 62); c.fillText(String(v), x + 26, y + 82);
+    c.fillStyle = INK; c.font = F(600, 24); c.fillText(l, x + 26, y + 124);
+  });
+  let y = 320 + 2 * th + 20 + 62;
+  // chip rows
+  const chips = (title, items, color, empty) => {
+    c.fillStyle = INK; c.font = F(700, 32); c.fillText(title, M, y); y += 22;
+    if (!items.length) { c.fillStyle = GREY; c.font = F(400, 25); c.fillText(empty, M, y + 34); y += 104; return; }
+    let x = M, rowY = y; c.font = F(600, 25);
+    for (const [k, n] of items) {
+      const label = `${k}  ·  ${n}`, w = c.measureText(label).width + 40;
+      if (x + w > W - M) { x = M; rowY += 62; if (rowY > y + 62) break; }
+      rrect(color + '1f', c, x, rowY, w, 50, 25); c.fillStyle = color; c.fillText(label, x + 20, rowY + 34); x += w + 12;
+    }
+    y = rowY + 50 + 54;
+  };
+  chips('Skills in the family', tally(withProf, id => prof(id).skills).slice(0, 10), GREEN, 'Add your skills in the app, so relatives know who to call.');
+  chips('Help on offer', tally(withProf.filter(id => prof(id).availableToHelp), id => prof(id).helpWith).slice(0, 8), '#1f4e79', 'Offer help in your profile: childcare, transport, repairs…');
+  // coming up
+  const ev = [...S.ann.values()].filter(a => a.date >= today).sort((a, b) => a.date.localeCompare(b.date)).slice(0, 2);
+  c.fillStyle = INK; c.font = F(700, 32); c.fillText('Coming up', M, y); y += 20;
+  if (!ev.length) { c.fillStyle = GREY; c.font = F(400, 25); c.fillText('No upcoming family events yet.', M, y + 34); y += 60; }
+  for (const a of ev) {
+    const d = new Date(a.date + 'T12:00:00');
+    rrect('#f4f5f7', c, M, y, W - 2 * M, 76, 18);
+    c.fillStyle = GREEN; c.font = F(800, 24); c.fillText(d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }).toUpperCase(), M + 22, y + 47);
+    c.fillStyle = INK; c.font = F(600, 27);
+    let t = a.title || 'Family event'; while (c.measureText(t).width > W - 2 * M - 170 && t.length > 4) t = t.slice(0, -2);
+    c.fillText(t === (a.title || 'Family event') ? t : t + '…', M + 140, y + 48); y += 88;
+  }
+  // tip (fills the space while few profiles are shared)
+  const fy = H - 210;
+  if (y < fy - 150) {
+    const by = fy - 140; rrect('#fbf6e9', c, M, by, W - 2 * M, 104, 20);
+    c.fillStyle = '#7a5a0c'; c.font = F(600, 25);
+    c.fillText('Add your skills, work and business to your profile:', M + 28, by + 44);
+    c.fillText('the more of us who share, the more we can help each other.', M + 28, by + 80);
+  }
+  // footer
+  c.fillStyle = '#141210'; c.fillRect(0, fy, W, 210);
+  zebraBand(c, 0, fy, W, 210, .10);
+  if (qr) { rrect('#fff', c, M, fy + 30, 150, 150, 14); c.drawImage(qr, M + 8, fy + 38, 134, 134); }
+  const tx = qr ? M + 180 : M;
+  c.fillStyle = '#fff'; c.font = F(800, 33); c.fillText('Need help? Looking for work?', tx, fy + 82);
+  c.font = F(500, 25); c.fillText('Open People in the app and find a relative.', tx, fy + 122);
+  c.fillStyle = '#ffb347'; c.font = F(700, 26); c.fillText(location.host.endsWith('github.io') ? 'aatundu-family-tree.web.app' : location.host, tx, fy + 160);
+  return cv;
+}
+async function shareGlance() {
+  const btn = $('#share-glance'); btn.disabled = true;
+  try {
+    const cv = await glanceCanvas(), url = cv.toDataURL('image/png');
+    const blob = await new Promise(r => cv.toBlob(r, 'image/png'));
+    const fname = `aatundu-family-at-a-glance-${todayStr()}.png`, file = new File([blob], fname, { type: 'image/png' });
+    const canShare = !!navigator.canShare?.({ files: [file] });
+    formDialog({
+      title: 'Family at a glance', hideOk: true,
+      html: `<img src="${url}" alt="Family at a glance picture" style="width:100%;border-radius:12px;border:1px solid var(--line,#e3e4e8)">
+        <p class="muted small" style="margin:10px 0">Only totals are shown: no names, ages or contact details. Share it on the family WhatsApp group.</p>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">${canShare ? '<button type="button" class="btn primary" id="glance-share">Share…</button>' : ''}
+        <a class="btn ${canShare ? '' : 'primary'}" id="glance-dl" href="${url}" download="${fname}">Download PNG</a></div>`,
+      onOpen: () => $('#glance-share')?.addEventListener('click', () =>
+        navigator.share({ files: [file], title: 'Aatundu: family at a glance' }).catch(e => e.name !== 'AbortError' && toast('Could not share; use Download instead', true)))
+    });
+  } catch (e) { console.error(e); toast('Could not create the picture', true); }
+  finally { btn.disabled = false; }
+}
+$('#share-glance').addEventListener('click', shareGlance);
+
+/* ================= people & skills directory ================= */
+S.pf = { q: '', skill: '', profession: '', emp: '', age: '', help: '', btype: '', loc: '', flags: new Set() };
+function peopleMatches() {
+  const f = S.pf, q = f.q.toLowerCase();
+  return [...S.profiles.keys()].filter(id => S.persons.has(id) && !isDead(id)).filter(id => {
+    const d = prof(id), p = P(id);
+    if (q && ![p.name, d.occupation, d.profession, d.location, d.businessName, d.businessType, d.jobInterests, d.about, ...(d.skills || []), ...(d.helpWith || [])].join(' ').toLowerCase().includes(q)) return false;
+    if (f.skill && !(d.skills || []).includes(f.skill)) return false;
+    if (f.profession && d.profession !== f.profession) return false;
+    if (f.emp && d.employment !== f.emp) return false;
+    if (f.age && ageGroup(id) !== f.age) return false;
+    if (f.help && !(d.availableToHelp && (d.helpWith || []).includes(f.help))) return false;
+    if (f.btype && d.businessType !== f.btype) return false;
+    if (f.loc && clean(d.location).split(',')[0] !== f.loc) return false;
+    if (f.flags.has('seeking') && !d.seekingJob) return false;
+    if (f.flags.has('help') && !d.availableToHelp) return false;
+    if (f.flags.has('business') && !(d.businessName || d.businessType)) return false;
+    if (f.flags.has('skills') && !(d.skills || []).length) return false;
+    return true;
+  }).sort((a, b) => P(a).name.localeCompare(P(b).name));
+}
+function opt(list, cur, all) { return `<option value="">${all}</option>` + list.map(([v, l]) => `<option value="${esc(v)}" ${v === cur ? 'selected' : ''}>${esc(l)}</option>`).join(''); }
+function renderPeople() {
+  const body = $('#people-body');
+  if (!S.user) { body.innerHTML = emptyCard('i-people', 'The family directory is for verified family members.', `<button class="btn primary" data-p="signin">Sign in</button>`); return; }
+  if (!canSeePhotos()) { body.innerHTML = emptyCard('i-me', S.myClaim ? `Once the admin verifies you as <strong>${esc(S.myClaim.personName)}</strong>, you can see and share profiles here.` : 'First show us who you are in the tree, then the admin will verify you.', S.myClaim ? '' : `<button class="btn primary" data-p="findme">Find myself</button>`); return; }
+  const f = S.pf, ids = [...S.profiles.keys()].filter(id => S.persons.has(id));
+  const allSkills = [...new Set([...SKILLS, ...ids.flatMap(id => prof(id).skills || [])])].sort();
+  const locs = tally(ids, id => clean(prof(id).location).split(',')[0]).map(r => r[0]);
+  const res = peopleMatches();
+  const keepFocus = document.activeElement?.id === 'pf-q';
+  body.innerHTML = `<div class="filters">
+      <div class="filter-row">
+        <input type="search" id="pf-q" placeholder="Search name, skill, job, place or business" value="${esc(f.q)}" aria-label="Search profiles">
+        ${S.myPersonId ? btn('myprofile', 'primary small', 'i-user', 'My profile') : ''}
+      </div>
+      <div class="filter-row">
+        <select data-k="skill" aria-label="Skill">${opt(allSkills.map(s => [s, s]), f.skill, 'Any skill')}</select>
+        <select data-k="profession" aria-label="Profession">${opt(PROFESSIONS.map(s => [s, s]), f.profession, 'Any profession')}</select>
+        <select data-k="emp" aria-label="Work status">${opt(EMPLOYMENT.slice(1), f.emp, 'Any work status')}</select>
+        <select data-k="age" aria-label="Age group">${opt(AGE_GROUPS.map(g => [g[0], `${g[1]} (${g[2]})`]), f.age, 'Any age')}</select>
+        <select data-k="help" aria-label="Help with">${opt(HELP.map(s => [s, s]), f.help, 'Any help')}</select>
+        <select data-k="btype" aria-label="Business type">${opt(BUSINESS.map(s => [s, s]), f.btype, 'Any business')}</select>
+        <select data-k="loc" aria-label="Place">${opt(locs.map(s => [s, s]), f.loc, 'Anywhere')}</select>
+      </div>
+      <div class="filter-row">${[['seeking', 'Looking for work'], ['help', 'Available to help'], ['business', 'Has a business'], ['skills', 'Has skills']].map(([k, l]) => `<button class="toggle" data-flag="${k}" aria-pressed="${f.flags.has(k)}">${l}</button>`).join('')}
+        <button class="btn ghost small" data-p="clear">Clear filters</button></div>
+    </div>
+    <div class="result-bar"><span><strong>${res.length}</strong> ${res.length === 1 ? 'person' : 'people'} found · ${S.profiles.size} profiles shared</span>
+      ${res.length ? `<button class="btn small" data-p="event"><svg class="ico" aria-hidden="true"><use href="#i-calendar"/></svg>Invite these people to an event</button>` : ''}</div>
+    ${res.length ? `<div class="cards">${res.slice(0, 120).map((id, i) => personCard(id, i)).join('')}</div>` : emptyCard('i-search', ids.length ? 'No one matches these filters.' : 'No profiles shared yet. Be the first!', S.myPersonId ? btn('myprofile', 'primary', 'i-user', 'Share my profile') : '')}`;
+  if (keepFocus) { const q = $('#pf-q'); q.focus(); q.setSelectionRange(q.value.length, q.value.length); }
+}
+function personCard(id, i) {
+  const p = P(id), d = prof(id), a = ageOf(id);
+  const flags = [d.seekingJob ? '<span class="chip pink">Looking for work</span>' : '', d.availableToHelp ? '<span class="chip green">Available to help</span>' : '', d.employment === 'unemployed' ? '<span class="chip">Unemployed</span>' : '', S.myPersonId === id ? '<span class="chip gold">You</span>' : '', isElderPerson(id) ? `<span class="chip gold">${esc(ELDER)}</span>` : '', ownerEmailOf(id) && isOnline(ownerEmailOf(id)) ? '<span class="chip green">● Online</span>' : ''].join('');
+  return `<article class="pcard" style="animation-delay:${Math.min(i * 25, 400)}ms">
+    <div class="pcard-h">${dotHTML(id)}<div><b>${esc(p.name)}</b><small>${[a != null ? a + ' yrs' : '', d.location].filter(Boolean).map(esc).join(' · ') || 'Generation ' + ((S.depth.get(id) || 0) + 1)}</small></div></div>
+    ${flags ? `<div class="chips">${flags}</div>` : ''}
+    ${d.occupation || d.profession || d.employment ? `<div class="line"><svg class="ico" aria-hidden="true"><use href="#i-briefcase"/></svg><span>${esc([d.occupation, d.profession, empLabel(d.employment)].filter(Boolean).join(' · '))}</span></div>` : ''}
+    ${(d.skills || []).length ? `<div class="line"><svg class="ico" aria-hidden="true"><use href="#i-tool"/></svg><span class="chips">${d.skills.slice(0, 8).map(s => `<span class="chip">${esc(s)}</span>`).join('')}</span></div>` : ''}
+    ${d.availableToHelp && (d.helpWith || []).length ? `<div class="line"><svg class="ico" aria-hidden="true"><use href="#i-hand"/></svg><span>${esc(d.helpWith.join(', '))}</span></div>` : ''}
+    ${d.businessName || d.businessType ? `<div class="line"><svg class="ico" aria-hidden="true"><use href="#i-store"/></svg><span>${esc([d.businessName, d.businessType, d.businessLocation].filter(Boolean).join(' · '))}</span></div>` : ''}
+    ${d.seekingJob && d.jobInterests ? `<div class="line"><svg class="ico" aria-hidden="true"><use href="#i-search"/></svg><span>Looking for: ${esc(d.jobInterests)}</span></div>` : ''}
+    <div class="acts">${chatButton(id)}${contactButtons(d)}<button class="btn small ghost" data-open="${id}">Details</button>${canPhoto(id) ? `<button class="btn small ghost" data-edit-prof="${id}">Edit</button>` : ''}</div>
+  </article>`;
+}
+let pfTimer;
+$('#people-body').addEventListener('input', e => {
+  if (e.target.id === 'pf-q') { clearTimeout(pfTimer); pfTimer = setTimeout(() => { S.pf.q = e.target.value.trim(); renderPeople(); }, 200); }
+});
+$('#people-body').addEventListener('change', e => { const k = e.target.dataset.k; if (k) { S.pf[k] = e.target.value; renderPeople(); } });
+$('#people-body').addEventListener('click', e => {
+  const t = e.target.closest('button'); if (!t) return;
+  if (t.dataset.flag) { S.pf.flags.has(t.dataset.flag) ? S.pf.flags.delete(t.dataset.flag) : S.pf.flags.add(t.dataset.flag); renderPeople(); }
+  else if (t.dataset.open) openPanel(t.dataset.open);
+  else if (t.dataset.editProf) editProfile(t.dataset.editProf);
+  else if (t.dataset.act === 'myprofile') editProfile(S.myPersonId);
+  else if (t.dataset.p === 'clear') { S.pf = { q: '', skill: '', profession: '', emp: '', age: '', help: '', btype: '', loc: '', flags: new Set() }; renderPeople(); }
+  else if (t.dataset.p === 'signin') signIn();
+  else if (t.dataset.p === 'findme') findMyself();
+  else if (t.dataset.p === 'event') {
+    const emails = peopleMatches().map(ownerEmailOf).filter(Boolean);
+    if (!emails.length) return toast('None of these people have a verified account yet, so they cannot get invitations.', true);
+    newAnnouncement({ preselect: emails });
+  }
+});
+
+/* ================= event tasks & volunteers ================= */
+function parseTasks(text) {
+  return String(text || '').split('\n').map(l => l.trim()).filter(Boolean).slice(0, 20).map((l, i) => {
+    const m = l.match(/^(.*?)(?:\s*[-–:x×]\s*(\d{1,3}))?\s*(?:people|persons|ppl)?$/i);
+    return { id: 't' + (i + 1), title: clean(m?.[1] || l).slice(0, 100), needed: Math.min(200, +(m?.[2] || 0)) };
+  });
+}
+function mapsLink(a) {
+  const m = String(a.mapUrl || '').trim();
+  if (/^https?:\/\//i.test(m)) return m;
+  if (/^-?\d+(\.\d+)?\s*,\s*-?\d+(\.\d+)?$/.test(m)) return 'https://www.google.com/maps?q=' + encodeURIComponent(m.replace(/\s/g, ''));
+  return a.location ? 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(a.location) : '';
+}
+function tasksHTML(a) {
+  if (!(a.tasks || []).length) return '';
+  return `<div class="tasks"><strong style="font-size:.86rem">Help needed</strong>${a.tasks.map(t => {
+    const vs = S.vols.filter(v => v.annId === a.id && v.taskId === t.id), mine = vs.some(v => v.email === S.email);
+    const pct = t.needed ? Math.min(100, Math.round(vs.length / t.needed * 100)) : 0;
+    return `<div class="task"><b>${esc(t.title)}</b><span class="muted" style="font-size:.8rem">${vs.length}${t.needed ? ' / ' + t.needed : ''} volunteer${vs.length === 1 ? '' : 's'}</span>
+      ${t.needed ? `<span class="prog" aria-hidden="true"><i style="width:${pct}%"></i></span>` : ''}
+      ${isMember() ? (mine ? `<button class="btn small" data-unvol="${a.id}__${t.id}">Withdraw</button>` : `<button class="btn small primary" data-vol="${a.id}" data-task="${t.id}"><svg class="ico" aria-hidden="true"><use href="#i-hand"/></svg>I'll help</button>`) : ''}
+      ${vs.length ? `<span class="who">${vs.map(v => esc(v.name || v.email)).join(', ')}</span>` : ''}</div>`;
+  }).join('')}</div>`;
+}
+async function volunteer(annId, taskId) {
+  await setDoc(doc(db, 'volunteers', `${annId}__${taskId}__${S.email}`), { annId, taskId, email: S.email, name: S.user.displayName || '', personId: S.myPersonId || '', createdAt: serverTimestamp() });
+  toast('Thank you for helping!'); const va = S.ann.get(annId); logAct('event.volunteer', '', `${va?.tasks?.find(t => t.id === taskId)?.title || 'Task'} at ${va?.title || 'an event'}`);
+}
+async function unvolunteer(key) { await deleteDoc(doc(db, 'volunteers', `${key}__${S.email}`)); toast('You withdrew from this task'); const [aid, tid] = key.split('__'), va = S.ann.get(aid); logAct('event.withdraw', '', `${va?.tasks?.find(t => t.id === tid)?.title || 'Task'} at ${va?.title || 'an event'}`); }
+
+
+/* ================= presence: who is online ================= */
+const ONLINE_MS = 150000;           // seen in the last 2.5 minutes = online
+let presenceTimer = null, presenceTick = null;
+S.presence = new Map(); S.chats = new Map(); S.chatOpen = null; S.chatMsgs = []; S.chatFirst = true;
+let chatMsgUnsub = null;
+const isOnline = em => { const p = S.presence.get(em); return !!(p && p.online && Date.now() - (p.lastSeen?.toMillis?.() || 0) < ONLINE_MS); };
+const onlineList = () => [...S.presence.entries()].filter(([em]) => em !== S.email && isOnline(em)).map(([em, p]) => ({ email: em, ...p })).sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+function lastSeenText(em) {
+  if (isOnline(em)) return 'Online now';
+  const t = S.presence.get(em)?.lastSeen?.toMillis?.(); if (!t) return 'Not seen yet';
+  const m = Math.round((Date.now() - t) / 60000);
+  if (m < 60) return `Active ${Math.max(1, m)} min ago`;
+  if (m < 1440) return `Active ${Math.round(m / 60)} h ago`;
+  return 'Last seen ' + new Date(t).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+}
+function personName(em) {
+  const m = S.members.find(x => x.email === em), pr = S.presence.get(em), c = S.chats.get(S.chatOpen);
+  return (m?.personId && P(m.personId)?.name) || pr?.name || m?.displayName || m?.personName || c?.names?.[em] || em.split('@')[0];
+}
+const personIdOf = em => S.members.find(x => x.email === em)?.personId || S.presence.get(em)?.personId || null;
+function avatarFor(em) {
+  const pid = personIdOf(em);
+  const dot = pid && S.persons.has(pid) ? dotHTML(pid) : `<span class="dot" aria-hidden="true">${esc(initials(personName(em)))}</span>`;
+  return `<span class="av-wrap">${dot}${isOnline(em) ? '<i class="online-dot" title="Online"></i>' : ''}</span>`;
+}
+async function setPresence(online) {
+  if (!S.email || !(S.isAdmin || S.myPersonId)) return;
+  try { await setDoc(doc(db, 'presence', S.email), { name: (S.myPersonId && P(S.myPersonId)?.name) || S.user?.displayName || '', personId: S.myPersonId || '', online, lastSeen: serverTimestamp() }); } catch (e) { console.warn('presence', e.code || e); }
+}
+function startPresence() {
+  stopPresence();
+  setPresence(!document.hidden);
+  presenceTimer = setInterval(() => { if (!document.hidden) setPresence(true); }, 60000);
+  presenceTick = setInterval(() => { renderOnline(); if (S.view === 'chat') renderChatSide(); }, 30000);
+}
+function stopPresence() { clearInterval(presenceTimer); clearInterval(presenceTick); presenceTimer = presenceTick = null; }
+document.addEventListener('visibilitychange', () => { if (presenceTimer) setPresence(!document.hidden); });
+addEventListener('pagehide', () => { if (presenceTimer) setPresence(false); });
+
+function renderOnline() {
+  const el = $('#online-now'); if (!el) return;
+  if (!(S.isAdmin || S.myPersonId)) { el.innerHTML = ''; el.hidden = true; return; }
+  const on = onlineList();
+  el.hidden = false;
+  el.innerHTML = `<div class="online-head"><span class="live-dot" aria-hidden="true"></span><strong>Online now</strong><span class="muted" style="margin:0">${on.length ? `${on.length} ${on.length === 1 ? 'relative' : 'relatives'}` : 'Nobody else right now'}</span>
+      <button class="btn small ghost" data-goto-chat style="margin-left:auto"><svg class="ico" aria-hidden="true"><use href="#i-chat"/></svg>Open chat</button></div>
+    ${on.length ? `<div class="online-list">${on.slice(0, 40).map(p => `<button class="online-person" data-chat="${esc(p.email)}" title="Chat with ${esc(personName(p.email))}">${avatarFor(p.email)}<span>${esc(personName(p.email).split(' ').slice(0, 2).join(' '))}</span></button>`).join('')}</div>` : ''}`;
+}
+
+/* ================= one-to-one chat ================= */
+const chatIdFor = em => [S.email, em].sort().join('__');
+const otherOf = c => c.members.find(m => m !== S.email) || S.email;
+const ms = t => t?.toMillis?.() || 0;
+const unreadOf = c => c.lastFrom && c.lastFrom !== S.email && ms(c.lastAt) > ms(c.seen?.[S.email]);
+function chatUnreadCount() { return [...S.chats.values()].filter(unreadOf).length; }
+function onChats(snap) {
+  const first = S.chatFirst; S.chatFirst = false;
+  snap.docChanges().forEach(ch => {
+    const c = { id: ch.doc.id, ...ch.doc.data({ serverTimestamps: 'estimate' }) };
+    if (ch.type === 'removed') { S.chats.delete(c.id); return; }
+    S.chats.set(c.id, c);
+    if (!first && unreadOf(c) && !(S.view === 'chat' && S.chatOpen === c.id && !document.hidden))
+      toast(`💬 ${personName(c.lastFrom)}: ${String(c.lastText || '').slice(0, 60)}`);
+  });
+  const open = S.chats.get(S.chatOpen);
+  if (open && S.view === 'chat' && !document.hidden && unreadOf(open)) markSeen(open.id);
+  updateChatBadge();
+  if (S.view === 'chat') renderChatSide();
+}
+function updateChatBadge() { const b = $('#chat-badge'); if (!b) return; const n = chatUnreadCount(); b.hidden = !n; b.textContent = n; }
+function markSeen(id) { setDoc(doc(db, 'chats', id), { seen: { [S.email]: serverTimestamp() } }, { merge: true }).catch(() => {}); }
+
+async function openChat(em) {
+  if (!S.user) return signIn();
+  if (!(S.isAdmin || S.myPersonId)) return toast('Chat is for verified family members. Find yourself in the tree first.', true);
+  if (!em || em === S.email) return;
+  const id = chatIdFor(em);
+  if (!S.chats.has(id)) {
+    try {
+      await setDoc(doc(db, 'chats', id), { members: [S.email, em].sort(), names: { [S.email]: (S.myPersonId && P(S.myPersonId)?.name) || S.user.displayName || '', [em]: personName(em) } }, { merge: true });
+    } catch (e) { return toast(friendlyError(e), true); }
+  }
+  S.chatOpen = id;
+  if (S.view !== 'chat') setView('chat'); else renderChat();
+  listenMessages(id);
+}
+function listenMessages(id) {
+  chatMsgUnsub?.(); S.chatMsgs = []; renderChatMain();
+  chatMsgUnsub = onSnapshot(query(collection(db, 'chats', id, 'messages'), orderBy('at'), limitToLast(300)), s => {
+    if (S.chatOpen !== id) return;
+    S.chatMsgs = s.docs.map(d => ({ id: d.id, ...d.data({ serverTimestamps: 'estimate' }) }));
+    renderChatMain();
+    const c = S.chats.get(id); if (c && unreadOf(c) && !document.hidden) markSeen(id);
+  }, e => { console.warn('messages', e.code || e); });
+}
+function closeChatFeed() { chatMsgUnsub?.(); chatMsgUnsub = null; }
+async function sendMessage(text) {
+  text = String(text || '').trim().slice(0, 2000); if (!text || !S.chatOpen) return;
+  const id = S.chatOpen;
+  await addDoc(collection(db, 'chats', id, 'messages'), { from: S.email, text, at: serverTimestamp() });
+  await setDoc(doc(db, 'chats', id), { lastText: text.slice(0, 200), lastAt: serverTimestamp(), lastFrom: S.email, seen: { [S.email]: serverTimestamp() } }, { merge: true });
+}
+
+function renderChat() {
+  const body = $('#chat-body');
+  if (!S.user) { body.innerHTML = emptyCard('i-chat', 'Chat is for verified family members.', `<button class="btn primary" data-c="signin">Sign in</button>`); return; }
+  if (!(S.isAdmin || S.myPersonId)) { body.innerHTML = emptyCard('i-me', S.myClaim ? `Once the admin verifies you as <strong>${esc(S.myClaim.personName)}</strong>, you can chat with relatives here.` : 'First show us who you are in the tree, then the admin will verify you.', S.myClaim ? '' : `<button class="btn primary" data-c="findme">Find myself</button>`); return; }
+  if (!$('#chat-ui')) body.innerHTML = `<div class="chat" id="chat-ui"><aside class="chat-side" id="chat-side"></aside><section class="chat-main" id="chat-main"></section></div>`;
+  renderChatSide(); renderChatMain();
+}
+function renderChatSide() {
+  const side = $('#chat-side'); if (!side) return;
+  const q = (side.querySelector('#chat-find')?.value || '').toLowerCase();
+  const focused = document.activeElement?.id === 'chat-find';
+  const on = onlineList();
+  const convs = [...S.chats.values()].filter(c => c.lastAt || c.id === S.chatOpen).sort((a, b) => ms(b.lastAt) - ms(a.lastAt));
+  const others = S.members.filter(m => m.email !== S.email && (!q || personName(m.email).toLowerCase().includes(q))).sort((a, b) => personName(a.email).localeCompare(personName(b.email)));
+  side.innerHTML = `
+    <div class="chat-sec"><h3><span class="live-dot" aria-hidden="true"></span>Online now (${on.length})</h3>
+      ${on.length ? on.map(p => convRow(p.email, 'Online now')).join('') : '<p class="empty-note">Nobody else is online right now.</p>'}</div>
+    <div class="chat-sec"><h3>Conversations</h3>
+      ${convs.length ? convs.map(c => convRow(otherOf(c), (c.lastFrom === S.email ? 'You: ' : '') + (c.lastText || 'New conversation'), c)).join('') : '<p class="empty-note">No conversations yet.</p>'}</div>
+    <div class="chat-sec"><h3>Start a chat</h3>
+      <input id="chat-find" type="search" class="chat-find" placeholder="Search family members…" value="${esc(q)}" aria-label="Search family members">
+      ${q ? others.slice(0, 30).map(m => convRow(m.email, lastSeenText(m.email))).join('') || '<p class="empty-note">No verified member with that name.</p>' : `<p class="empty-note">${others.length} verified members can chat.</p>`}</div>`;
+  if (focused) { const f = $('#chat-find'); f.focus(); f.setSelectionRange(f.value.length, f.value.length); }
+  $('#chat-ui')?.classList.toggle('has-open', !!S.chatOpen);
+}
+function convRow(em, sub, c) {
+  const id = chatIdFor(em), un = c && unreadOf(c);
+  return `<button class="conv${S.chatOpen === id ? ' on' : ''}${un ? ' unread' : ''}" data-chat="${esc(em)}">${avatarFor(em)}
+    <span class="conv-t"><b>${esc(personName(em))}</b><small>${esc(sub)}</small></span>${un ? '<i class="nbadge">•</i>' : ''}</button>`;
+}
+function renderChatMain() {
+  const main = $('#chat-main'); if (!main) return;
+  const c = S.chats.get(S.chatOpen);
+  if (!S.chatOpen) { main.innerHTML = `<div class="chat-empty">${emptyCard('i-chat', 'Choose someone who is online, or search for a family member to start chatting.')}</div>`; return; }
+  const em = c ? otherOf(c) : S.chatOpen.split('__').find(x => x !== S.email);
+  const pid = personIdOf(em);
+  const box = main.querySelector('.msgs'), atBottom = !box || box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+  const draft = main.querySelector('#chat-text')?.value || '';
+  const hadFocus = document.activeElement?.id === 'chat-text';
+  let lastDay = '';
+  const msgs = S.chatMsgs.map(m => {
+    const t = m.at?.toDate?.() || new Date(), day = t.toDateString();
+    const sep = day !== lastDay ? `<div class="day-sep">${esc(t.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' }))}</div>` : '';
+    lastDay = day;
+    return `${sep}<div class="msg ${m.from === S.email ? 'me' : 'them'}"><p>${esc(m.text)}</p><time>${t.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}</time></div>`;
+  }).join('');
+  main.innerHTML = `<header class="chat-h"><button class="icon-act chat-back" data-c="back" aria-label="Back to conversations"><svg class="ico" aria-hidden="true"><use href="#i-up"/></svg></button>
+      ${avatarFor(em)}<div class="conv-t"><b>${esc(personName(em))}</b><small class="${isOnline(em) ? 'is-on' : ''}">${esc(lastSeenText(em))}</small></div>
+      ${pid && S.persons.has(pid) ? `<button class="btn small ghost" data-open="${pid}" style="margin-left:auto">Profile</button>` : ''}</header>
+    <div class="msgs" role="log" aria-live="polite">${msgs || `<p class="empty-note" style="text-align:center;margin:auto">Say hello to ${esc(personName(em).split(' ')[0])} 👋</p>`}</div>
+    <form class="composer" id="chat-form"><textarea id="chat-text" rows="1" maxlength="2000" placeholder="Write a message…" aria-label="Message">${esc(draft)}</textarea>
+      <button class="btn primary" type="submit" aria-label="Send"><svg class="ico" aria-hidden="true"><use href="#i-send"/></svg><span class="send-l">Send</span></button></form>`;
+  const nb = main.querySelector('.msgs'); if (atBottom) nb.scrollTop = nb.scrollHeight;
+  if (hadFocus || innerWidth > 860) { const ta = $('#chat-text'); ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }
+}
+$('#chat-body').addEventListener('submit', async e => {
+  if (e.target.id !== 'chat-form') return; e.preventDefault();
+  const ta = $('#chat-text'), text = ta.value; if (!text.trim()) return;
+  ta.value = '';
+  try { await sendMessage(text); } catch (err) { ta.value = text; toast(friendlyError(err), true); }
+});
+$('#chat-body').addEventListener('keydown', e => {
+  if (e.target.id === 'chat-text' && e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('#chat-form').requestSubmit(); }
+});
+$('#chat-body').addEventListener('input', e => { if (e.target.id === 'chat-find') renderChatSide(); });
+$('#chat-body').addEventListener('click', e => {
+  const t = e.target.closest('button'); if (!t) return;
+  if (t.dataset.c === 'back') { S.chatOpen = null; closeChatFeed(); renderChat(); }
+  else if (t.dataset.c === 'signin') signIn();
+  else if (t.dataset.c === 'findme') findMyself();
+  else if (t.dataset.open) openPanel(t.dataset.open);
+});
+document.addEventListener('click', e => {
+  const c = e.target.closest('[data-chat]'); if (c) { e.preventDefault(); if (!$('#panel').hidden) closePanel(); openChat(c.dataset.chat); return; }
+  if (e.target.closest('[data-goto-chat]')) setView('chat');
+});
+function chatButton(pid, cls = 'small') {
+  const em = ownerEmailOf(pid);
+  if (!em || em === S.email || !(S.isAdmin || S.myPersonId)) return '';
+  return `<button class="btn ${cls}${isOnline(em) ? ' primary' : ''}" data-chat="${esc(em)}"><svg class="ico" aria-hidden="true"><use href="#i-chat"/></svg>${isOnline(em) ? 'Chat · online' : 'Chat'}</button>`;
+}
+
+
+function setView(v) {
+  if (v === 'admin' && !S.isAdmin) v = 'tree';
+  S.view = v;
+  document.querySelectorAll('.nav-btn[data-view]').forEach(b => b.dataset.view === v ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current'));
+  ['tree', 'people', 'chat', 'news', 'admin'].forEach(k => { $('#view-' + k).hidden = k !== v; });
+  scrollTo(0, 0);
+  if (v !== 'tree' && !$('#panel').hidden) closePanel();
+
+  if (v === 'news') { renderNews(); localStorage.setItem('ft-news-seen', String(Date.now())); }
+  if (v === 'admin') renderAdmin();
+  if (v === 'people') renderPeople();
+  if (v === 'chat') { renderChat(); if (S.chatOpen && !chatMsgUnsub) listenMessages(S.chatOpen); const c = S.chats.get(S.chatOpen); if (c && unreadOf(c)) markSeen(c.id); }
+  else closeChatFeed();
+  if (v === 'tree') renderDashboard();
+  updateBadges();
+}
+document.querySelectorAll('.nav-btn[data-view]').forEach(b => b.onclick = () => setView(b.dataset.view));
+function updateBadges() {
+  const seen = +localStorage.getItem('ft-news-seen') || 0;
+  const unseen = [...S.ann.values()].filter(a => a.createdByEmail !== S.email && (a.createdAt?.toMillis?.() || 0) > seen).length;
+  const nb = $('#news-badge'); nb.hidden = !unseen || S.view === 'news'; nb.textContent = unseen;
+  const pending = S.claims.length + S.helpReqs.length + S.reports.filter(r => r.status === 'new').length + nominationsByPerson().length;
+  const ab = $('#admin-badge'); ab.hidden = !pending; ab.textContent = pending;
+  $('#nav-admin').hidden = !S.isAdmin;
+  updateChatBadge();
+}
+function rerenderViews() { updateBadges(); if (S.view === 'news') renderNews(); if (S.view === 'admin') renderAdmin(); if (S.view === 'people') renderPeople(); }
+let dashT; function rerenderData() { clearTimeout(dashT); dashT = setTimeout(() => { if (S.view === 'tree') renderDashboard(); if (S.view === 'people') renderPeople(); refreshPanel(); renderBanner(); }, 150); }
+
+/* ================= onboarding banner ================= */
+function renderBanner() {
+  const b = $('#onboard-banner');
+  let h = '';
+  if (!S.user) h = `<span>Are you part of the <strong>Aatundu family</strong>? Sign in (with Google, or without if you have no Google account), then find your own name to add your children and their photos.</span><button class="btn primary small" data-b="signin">Sign in</button>`;
+  else if (!S.isAdmin && !S.myPersonId && S.ownerReady) {
+    h = S.myClaim ? `<span>Thank you! Your request to be verified as <strong>${esc(S.myClaim.personName)}</strong> is waiting for the admin.</span>`
+      : `<span>Welcome, <strong>${esc(S.user.displayName?.split(' ')[0] || 'family member')}</strong>! Please show us who you are: find <strong>your own name</strong> in the tree.</span><button class="btn accent small" data-b="findme">Find myself</button>`;
+  }
+  else if (S.myPersonId && S.ownerReady && roleKey && !S.profiles.has(S.myPersonId) && !sessionStorage.getItem('ft-prof-later'))
+    h = `<span><strong>Share your profile</strong>: your skills, work, business and whether you can help. It helps the family find a plumber, a teacher, or someone looking for work.</span><span class="row" style="margin:0"><button class="btn primary small" data-b="profile">Share my profile</button><button class="btn ghost small" data-b="later">Later</button></span>`;
+  b.innerHTML = h; b.hidden = !h; setTopVar();
+}
+$('#onboard-banner').addEventListener('click', e => { const t = e.target.closest('[data-b]'); if (!t) return;
+  ({ signin: signIn, findme: findMyself, profile: () => editProfile(S.myPersonId), later: () => { sessionStorage.setItem('ft-prof-later', '1'); renderBanner(); } })[t.dataset.b]?.(); });
+
+/* ================= auth & live feeds ================= */
+const provider = new GoogleAuthProvider();
+provider.setCustomParameters({ prompt: 'select_account' });
+const idLabel = e => String(e || '').startsWith('device:') ? 'No Google account (signs in on their device)' : e;
+function signIn() {
+  formDialog({
+    title: 'Sign in', ok: 'Request access', hideOk: true,
+    html: `<p class="lead">Family members sign in to add children, share their profile, chat and see events.</p>
+      <button type="button" class="btn google" id="dlg-google" style="width:100%;min-height:48px;margin:12px 0"><svg class="ico" aria-hidden="true"><use href="#i-google"/></svg>Sign in with Google</button>
+      <div class="field check" style="margin-top:16px"><input id="f-nogoogle" name="nogoogle" type="checkbox"><label for="f-nogoogle">I do not have a Google account</label></div>
+      <div id="nog-wrap" hidden>
+        ${field({ name: 'devname', label: 'Your full name', max: 80, help: 'As it appears (or should appear) in the family tree' })}
+        <p class="lead" style="font-size:.85rem">This phone or computer becomes your key: you pick your name in the tree and the admin accepts you. After that, this device opens the app straight away, with no password. On another device you simply request access again.</p>
+      </div>`,
+    onOpen: () => {
+      $('#dlg-google').onclick = () => { $('#dialog').close(); signInGoogle(); };
+      const cb = $('#f-nogoogle'); cb.onchange = () => { $('#nog-wrap').hidden = !cb.checked; $('#dialog-ok').hidden = !cb.checked; if (cb.checked) $('#f-devname').focus(); };
+    },
+    onSubmit: async v => {
+      const name = clean(v.devname); if (!name) { toast('Please type your name', true); return false; }
+      try {
+        onboardShown = true;
+        const cred = await signInAnonymously(auth);
+        await updateProfile(cred.user, { displayName: name });
+        renderAccount();
+        toast(`Welcome, ${name.split(' ')[0]}! Now find your name in the tree`);
+        setTimeout(findMyself, 700);
+      } catch (e) {
+        if (e.code === 'auth/operation-not-allowed' || e.code === 'auth/admin-restricted-operation') { toast('Sign-in without Google is not switched on yet. Please ask the family admin.', true); return false; }
+        throw e;
+      }
+    }
+  });
+}
+async function signInGoogle() {
+  try { await signInWithPopup(auth, provider); }
+  catch (e) {
+    if (['auth/popup-blocked', 'auth/operation-not-supported-in-this-environment', 'auth/cancelled-popup-request'].includes(e.code)) await signInWithRedirect(auth, provider);
+    else toast(friendlyError(e), true);
+  }
+}
+getRedirectResult(auth).catch(e => toast(friendlyError(e), true));
+
+const unsubs = [], roleUnsubs = [];
+const stop = arr => { arr.forEach(u => u()); arr.length = 0; };
+let roleKey = '', onboardShown = false;
+onAuthStateChanged(auth, async user => {
+  stop(unsubs); stop(roleUnsubs); roleKey = ''; stopPresence(); closeChatFeed(); S.chats = new Map(); S.presence = new Map(); S.chatOpen = null;
+  Object.assign(S, { user, isDevice: !!user?.isAnonymous, email: user ? (user.email?.toLowerCase() || 'device:' + user.uid) : null, isAdmin: false, isElder: false, myPersonId: null, helps: [], myClaim: null, ownerReady: false,
+    members: [], annParts: {}, myReports: [], myHelpReqs: [], claims: [], helpReqs: [], reports: [] });
+  S.ann = new Map(); S.thumbs = new Map(); S.fullPhotos = new Map(); calToken = null;
+  if (S.email) {
+    try { S.isAdmin = (await getDoc(doc(db, 'admins', S.email))).exists(); } catch {}
+    try { const c = await getDoc(doc(db, 'claims', S.email)); if (c.exists()) S.myClaim = c.data(); } catch {}
+    unsubs.push(onSnapshot(doc(db, 'owners', S.email), s => {
+      const had = S.myPersonId;
+      S.myPersonId = s.exists() ? s.data().personId : null; S.helps = s.exists() ? (s.data().helps || []) : [];
+      S.ownerReady = true;
+      if (S.myPersonId && !had && !S.isAdmin) { S.myClaim = null; toast('You are verified! You can now add and edit your children'); }
+      startRoleFeeds(); refreshAfterAuth();
+      if (!S.isAdmin && !S.myPersonId && !S.myClaim && !onboardShown && S.rootId) { onboardShown = true; setTimeout(findMyself, 900); }
+    }, () => { S.ownerReady = true; refreshAfterAuth(); }));
+    unsubs.push(onSnapshot(doc(db, 'elders', S.email), s => {
+      const was = S.isElder; S.isElder = s.exists();
+      if (S.isElder && !was && S.ownerReady) toast(`You are now ${ELDER}: you can add and edit details for the whole family`);
+      if (was !== S.isElder) { renderAccount(); refreshPanel(); }
+    }, () => {}));
+    unsubs.push(onSnapshot(query(collection(db, 'reports'), where('createdByEmail', '==', S.email)), s => { S.myReports = s.docs.map(d => ({ id: d.id, ...d.data() })); rerenderViews(); }, () => {}));
+    unsubs.push(onSnapshot(query(collection(db, 'helpRequests'), where('helperEmail', '==', S.email)), s => { S.myHelpReqs = s.docs.map(d => ({ id: d.id, ...d.data() })); refreshPanel(); }, () => {}));
+    toast(`Welcome, ${user.displayName?.split(' ')[0] || 'there'}${S.isAdmin ? ' (admin)' : ''}`);
+    if (S.isAdmin) startRoleFeeds();
+  }
+  refreshAfterAuth();
+});
+function startRoleFeeds() {
+  const key = `${S.isAdmin}|${!!S.myPersonId}`;
+  if (key === roleKey) return;
+  roleKey = key; stop(roleUnsubs); S.elders = new Map(); S.noms = []; S.myNoms = []; S.ann = new Map(); S.annParts = {}; S.profiles = new Map(); S.vols = []; S.activity = [];
+  stopPresence(); closeChatFeed(); S.presence = new Map(); S.chats = new Map(); S.chatFirst = true; S.chatOpen = null; updateChatBadge();
+  rerenderData();
+  if (!S.isAdmin && !S.myPersonId) { renderOnline(); return; }
+  const err = e => console.warn('feed', e.code || e);
+  roleUnsubs.push(onSnapshot(collection(db, 'thumbs'), s => { S.thumbs = new Map(s.docs.map(d => [d.id, d.data().img])); renderBranch(); refreshPanel(); }, err));
+  roleUnsubs.push(onSnapshot(collection(db, 'presence'), s => { S.presence = new Map(s.docs.map(d => [d.id, d.data({ serverTimestamps: 'estimate' })])); renderOnline(); if (S.view === 'chat') { renderChatSide(); const h = $('#chat-main .chat-h small'); if (h && S.chatOpen) { const em = S.chatOpen.split('__').find(x => x !== S.email); h.textContent = lastSeenText(em); h.classList.toggle('is-on', isOnline(em)); } } if (S.view === 'people') renderPeople(); }, err));
+  roleUnsubs.push(onSnapshot(query(collection(db, 'chats'), where('members', 'array-contains', S.email)), onChats, err));
+  startPresence();
+  roleUnsubs.push(onSnapshot(collection(db, 'elders'), s => { S.elders = new Map(s.docs.map(d => [d.id, d.data()])); rerenderData(); rerenderViews(); }, err));
+  if (S.isAdmin) roleUnsubs.push(onSnapshot(collection(db, 'elderNominations'), s => { S.noms = s.docs.map(d => ({ id: d.id, ...d.data() })); rerenderViews(); }, err));
+  else roleUnsubs.push(onSnapshot(query(collection(db, 'elderNominations'), where('byEmail', '==', S.email)), s => { S.myNoms = s.docs.map(d => ({ id: d.id, ...d.data() })); refreshPanel(); }, err));
+  roleUnsubs.push(onSnapshot(collection(db, 'profiles'), s => { S.profiles = new Map(s.docs.map(d => [d.id, d.data()])); rerenderData(); }, err));
+  roleUnsubs.push(onSnapshot(collection(db, 'volunteers'), s => { S.vols = s.docs.map(d => ({ id: d.id, ...d.data() })); if (S.view === 'news') renderNews(); }, err));
+  roleUnsubs.push(onSnapshot(collection(db, 'owners'), s => { S.members = s.docs.map(d => ({ email: d.id, ...d.data() })); rerenderViews(); }, err));
+  const annCol = collection(db, 'announcements');
+  const mergeAnn = () => { S.ann = new Map(); Object.values(S.annParts).forEach(m => m.forEach((v, k) => S.ann.set(k, v))); rerenderViews(); };
+  const feed = (name, q) => roleUnsubs.push(onSnapshot(q, s => { S.annParts[name] = new Map(s.docs.map(d => [d.id, { id: d.id, ...d.data() }])); mergeAnn(); }, err));
+  if (S.isAdmin) {
+    feed('all', annCol);
+    roleUnsubs.push(onSnapshot(collection(db, 'claims'), s => { S.claims = s.docs.map(d => ({ email: d.id, ...d.data() })); rerenderViews(); }, err));
+    roleUnsubs.push(onSnapshot(collection(db, 'helpRequests'), s => { S.helpReqs = s.docs.map(d => ({ id: d.id, ...d.data() })); rerenderViews(); }, err));
+    roleUnsubs.push(onSnapshot(collection(db, 'reports'), s => { S.reports = s.docs.map(d => ({ id: d.id, ...d.data() })); rerenderViews(); }, err));
+    roleUnsubs.push(onSnapshot(query(collection(db, 'activity'), orderBy('at', 'desc'), limit(1000)), s => { S.activity = s.docs.map(d => ({ id: d.id, ...d.data() })); if (S.adminTab === 'activity' && document.activeElement?.id !== 'act-q') rerenderViews(); }, err));
+  } else {
+    feed('everyone', query(annCol, where('audienceAll', '==', true)));
+    feed('invited', query(annCol, where('audienceEmails', 'array-contains', S.email)));
+    feed('mine', query(annCol, where('createdByEmail', '==', S.email)));
+  }
+}
+function refreshPanel() { const id = $('#panel').dataset.id; if (!$('#panel').hidden && id && S.persons.has(id)) openPanel(id); }
+function refreshAfterAuth() { renderAccount(); renderBanner(); updateBadges(); renderBranch(); refreshPanel(); rerenderViews(); if (S.view === 'admin' && !S.isAdmin) setView('tree'); }
+
+function renderAccount() {
+  const el = $('#account');
+  if (!S.user) { el.innerHTML = `<button class="btn google" id="signin"><svg class="ico" aria-hidden="true"><use href="#i-user"/></svg><span>Sign in</span></button>`; $('#signin').onclick = signIn; return; }
+  const u = S.user;
+  el.innerHTML = `<button class="user-chip" id="user-chip" aria-haspopup="menu" aria-expanded="false" aria-label="Account menu for ${esc(u.displayName || u.email || 'family member')}">
+      ${u.photoURL ? `<img class="avatar-img" src="${esc(u.photoURL)}" alt="" referrerpolicy="no-referrer">` : `<span class="avatar-img" style="display:grid;place-items:center;background:var(--gold);color:#1D1D1F;font-weight:800">${esc(initials(u.displayName || u.email || 'F M'))}</span>`}
+      <span class="uname">${esc(u.displayName?.split(' ')[0] || u.email || 'Me')}</span></button>`;
+  $('#user-chip').onclick = e => { e.stopPropagation(); toggleMenu(); };
+}
+function confirmSignOut() {
+  const go = () => setPresence(false).finally(() => signOut(auth)).then(() => { setView('tree'); toast('Signed out'); });
+  if (!S.isDevice) return go();
+  formDialog({ title: 'Sign out of this device?', ok: 'Sign out', okClass: 'danger',
+    html: '<p>You signed in without a Google account, so this device is your key. If you sign out, you will need to <strong>request access again</strong> and wait for the admin to accept you.</p>',
+    onSubmit: go });
+}
+function toggleMenu() {
+  const old = document.querySelector('.menu'); const chip = $('#user-chip');
+  if (old) { old.remove(); chip?.setAttribute('aria-expanded', 'false'); return; }
+  const u = S.user, m = document.createElement('div'); m.className = 'menu'; m.setAttribute('role', 'menu');
+  const status = S.isAdmin ? '<span class="badge">Admin</span>' : S.isElder ? `<span class="badge green">${esc(ELDER)} · ${esc(P(S.myPersonId)?.name || '')}</span>` : S.myPersonId ? `<span class="badge green">Verified · ${esc(P(S.myPersonId)?.name || '')}</span>` : S.myClaim ? '<span class="badge grey">Waiting for verification</span>' : '<span class="badge grey">Not yet verified</span>';
+  m.innerHTML = `<div class="menu-head"><strong>${esc(u.displayName || '')}</strong>${S.isDevice ? 'Signed in on this device (no Google account)' : esc(u.email)}<div style="margin-top:.35rem">${status}</div></div>
+    ${S.myPersonId ? `<button class="btn" role="menuitem" data-m="me"><svg class="ico" aria-hidden="true"><use href="#i-target"/></svg>Go to my node</button>` : ''}
+    ${!S.myPersonId && !S.isAdmin && !S.myClaim ? `<button class="btn" role="menuitem" data-m="findme"><svg class="ico" aria-hidden="true"><use href="#i-me"/></svg>Find myself in the tree</button>` : ''}
+    ${S.helps.filter(h => P(h)).map(h => `<button class="btn" role="menuitem" data-m="go" data-id="${h}"><svg class="ico" aria-hidden="true"><use href="#i-help"/></svg>Helping: ${esc(P(h).name)}</button>`).join('')}
+    <button class="btn" role="menuitem" data-m="news"><svg class="ico" aria-hidden="true"><use href="#i-news"/></svg>Events</button>
+    ${S.isAdmin || S.myPersonId ? `<button class="btn" role="menuitem" data-m="chat"><svg class="ico" aria-hidden="true"><use href="#i-chat"/></svg>Chat</button>` : ''}
+    ${S.myPersonId ? `<button class="btn" role="menuitem" data-m="profile"><svg class="ico" aria-hidden="true"><use href="#i-user"/></svg>My profile &amp; skills</button>` : ''}
+    ${S.isAdmin ? `<button class="btn" role="menuitem" data-m="admin"><svg class="ico" aria-hidden="true"><use href="#i-shield"/></svg>Admin desk</button>` : ''}
+    <a class="btn" role="menuitem" href="guide/"><svg class="ico" aria-hidden="true"><use href="#i-help"/></svg>Help &amp; guides</a>
+    <button class="btn" role="menuitem" data-m="activity"><svg class="ico" aria-hidden="true"><use href="#i-list"/></svg>My activity</button>
+    <button class="btn" role="menuitem" data-m="out"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg>Sign out</button>`;
+  document.body.appendChild(m);
+  const cr = chip.getBoundingClientRect(); m.style.top = (cr.bottom + 8) + 'px'; m.style.right = Math.max(12, innerWidth - cr.right) + 'px';
+  chip.setAttribute('aria-expanded', 'true'); m.querySelector('button')?.focus();
+  m.onclick = e => {
+    const b = e.target.closest('[data-m]'); if (!b) return; m.remove();
+    ({ me: () => reveal(S.myPersonId), go: () => reveal(b.dataset.id), findme: findMyself, news: () => setView('news'), chat: () => setView('chat'), profile: () => editProfile(S.myPersonId), admin: () => setView('admin'), activity: showMyActivity,
+       out: confirmSignOut })[b.dataset.m]?.();
+  };
+}
+document.addEventListener('click', e => { if (!e.target.closest('.menu')) document.querySelector('.menu')?.remove(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape') document.querySelector('.menu')?.remove(); });
+
+/* ================= people feed ================= */
+$('#admin-body').addEventListener('submit', async e => {
+  if (e.target.id !== 'settings-form') return;
+  e.preventDefault();
+  const v = clean($('#set-elder').value).slice(0, 40);
+  if (!v) { toast('Please type a name for the role', true); return; }
+  try {
+    const before = ELDER;
+    await setDoc(doc(db, 'settings', 'app'), { elderTitle: v, updatedAt: serverTimestamp(), updatedBy: S.email }, { merge: true });
+    toast('Settings saved'); if (v !== before) logAct('settings.save', '', `Role renamed from “${before}” to “${v}”`);
+  } catch (err) { toast(friendlyError(err), true); }
+});
+onSnapshot(doc(db, 'settings', 'app'), s => {
+  const t = (s.exists() && clean(s.data().elderTitle || '')) || ELDER_DEFAULT;
+  if (t === ELDER) return;
+  ELDER = t; renderAccount(); refreshPanel(); rerenderData(); rerenderViews();
+}, () => {});
+onSnapshot(collection(db, 'persons'), snap => {
+  S.persons.clear(); S.kids.clear();
+  snap.forEach(d => S.persons.set(d.id, { id: d.id, ...d.data() }));
+  // The root is whoever has no parent. It is not fixed: when an earlier ancestor is added above the
+  // current root, that ancestor becomes the root and every generation number shifts down by one.
+  const tops = [];
+  for (const p of S.persons.values()) {
+    if (!p.parentId || !S.persons.has(p.parentId)) { tops.push(p.id); continue; }
+    if (!S.kids.has(p.parentId)) S.kids.set(p.parentId, []);
+    S.kids.get(p.parentId).push(p.id);
+  }
+  for (const arr of S.kids.values()) arr.sort((a, b) => (P(a).order ?? 0) - (P(b).order ?? 0) || P(a).name.localeCompare(P(b).name));
+  // if a write is half-way (two parentless people for a moment), keep the one with the larger family
+  const root = tops.sort((a, b) => descendantsCount(b) - descendantsCount(a))[0] || null;
+  const prevRoot = S.rootId;
+  S.rootId = root; S.depth.clear();
+  if (prevRoot && root && prevRoot !== root) { S.expanded.add(root); S.expanded.add(prevRoot); }
+  let maxGen = 0, families = 0, memory = 0;
+  const st = root ? [[root, 0]] : [];
+  while (st.length) { const [id, g] = st.pop(); S.depth.set(id, g); maxGen = Math.max(maxGen, g); if (childIds(id).length) families++; if (P(id).deceased) memory++; childIds(id).forEach(c => st.push([c, g + 1])); }
+  $('#count-top').textContent = `${S.persons.size} members · ${maxGen + 1} generations`;
+  S.stats = { maxGen, families, memory }; renderDashboard();
+  renderLegend(maxGen);
+  if (S.firstRender && root) {
+    S.firstRender = false;
+    S.expanded = new Set([root, ...childIds(root)]);
+    const m = location.hash.match(/p=([\w-]+)/);
+    update(root, true); hideSplash();
+    setTimeout(() => (m && S.persons.has(m[1])) ? reveal(m[1]) : focusOn(root, { k: innerWidth < 700 ? .72 : .95, fy: .8 }), 350);
+  } else {
+    for (const id of [...S.expanded]) if (!S.persons.has(id)) S.expanded.delete(id);
+    if (S.selected && !S.persons.has(S.selected)) S.selected = null;
+    update(null, true); refreshPanel();
+    if (S.tab === 'list') renderOutline();
+    if (S.view === 'admin') renderAdmin();
+  }
+}, err => { console.error(err); hideSplash(); toast('Could not load the family tree. Check your connection and refresh.', true); });
+
+applySettings(false);
+renderAccount(); renderBanner();
+
+/* ================= PWA ================= */
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+let deferredPrompt = null;
+addEventListener('beforeinstallprompt', e => { e.preventDefault(); deferredPrompt = e; $('#install-btn').hidden = false; });
+$('#install-btn').onclick = async () => { if (!deferredPrompt) return; deferredPrompt.prompt(); await deferredPrompt.userChoice; deferredPrompt = null; $('#install-btn').hidden = true; };
+const isIOS = /iphone|ipad|ipod/i.test(navigator.userAgent), standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+if (isIOS && !standalone && !localStorage.getItem('ft-ios-hint')) setTimeout(() => { toast('Install on iPhone: tap Share, then “Add to Home Screen”'); localStorage.setItem('ft-ios-hint', '1'); }, 6000);

@@ -1,0 +1,11 @@
+node_modules/
+.firebase/
+*.log
+# private source data – lives in Firestore, not in the public repo
+data.json
+guide/_build/
+zebra.jpg
+zebraMain.jpg
+firestore.seed.rules
+firebase.seed.json
+*.keystore

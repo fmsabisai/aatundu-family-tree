@@ -1,0 +1,8 @@
+[{
+  "relation": ["delegate_permission/common.handle_all_urls"],
+  "target": {
+    "namespace": "android_app",
+    "package_name": "app.web.aatundu_family_tree.twa",
+    "sha256_cert_fingerprints": ["63:9D:F4:3D:56:FD:C2:EF:72:9A:F7:04:2C:59:84:58:49:DE:5B:BC:A6:0B:26:52:8D:AD:CF:B2:57:FE:FB:46"]
+  }
+}]
