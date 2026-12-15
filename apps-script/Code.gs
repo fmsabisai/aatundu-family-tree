@@ -7,7 +7,7 @@
  * Google, then checks the caller's rights in Firestore *as that user* (so the same
  * security rules apply). Nobody gets direct access to the Drive folder.
  */
-const FOLDER_ID = 'PASTE_THE_ID_OF_A_PRIVATE_DRIVE_FOLDER_HERE';
+const FOLDER_ID = '1CUH86s10aE1BcWEvjutZ6ErEyNy04G3p';
 const PROJECT   = 'aatundu-family-tree';
 const API_KEY   = 'AIzaSyDIS-YdrsOxxsTN3e1Zb2_fHd2unxK594I';
 const FS = 'https://firestore.googleapis.com/v1/projects/' + PROJECT + '/databases/(default)/documents/';

@@ -530,3 +530,20 @@ html.hc .msg.me { background: #ffd400; color: #000; }
 .act-m .badge { background: var(--muted); }
 .linkish { background: none; border: 0; padding: 0; font: inherit; font-weight: 600; color: var(--accent); cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
 #act-dlg { max-height: 60vh; overflow: auto; }
+
+/* ===== family name & slogan ===== */
+.family-hero { text-align: center; padding: 18px 12px 6px; }
+.fam-name { margin: 0; font-size: clamp(1.6rem, 4.6vw, 2.5rem); font-weight: 800; letter-spacing: -.02em; line-height: 1.1; color: var(--ink); }
+.fam-name::after { content: ''; display: block; width: 120px; height: 7px; margin: 10px auto 0; border-radius: 4px; background: var(--stripes); background-size: 64px 7px; }
+.slogan { margin-top: 8px; font: italic 600 clamp(1rem, 2.6vw, 1.2rem)/1.4 var(--font); color: var(--accent); background: none; border: 0; padding: 4px 10px; border-radius: 8px; cursor: pointer; text-decoration: underline dotted rgba(164,72,14,.5); text-underline-offset: 5px; }
+.slogan:hover, .slogan[aria-expanded=true] { background: var(--gold-soft); text-decoration-style: solid; }
+.slogan-modal { position: fixed; inset: 0; z-index: 400; display: grid; place-items: center; padding: 20px; background: rgba(20,18,16,.45); opacity: 0; transition: opacity .18s; }
+.slogan-modal.show { opacity: 1; }
+.slogan-card { position: relative; width: min(520px, 100%); max-height: 80vh; overflow: auto; background: var(--surface); border-radius: 16px; padding: 34px 26px 24px; text-align: center; box-shadow: 0 20px 50px rgba(0,0,0,.35); transform: translateY(12px) scale(.97); transition: transform .2s; }
+.slogan-modal.show .slogan-card { transform: none; }
+.slogan-card::before { content: ''; position: absolute; left: 0; right: 0; top: 0; height: 10px; background: var(--stripes); background-size: 64px 10px; }
+.slogan-x { position: absolute; top: 18px; right: 12px; width: 34px; height: 34px; }
+.slogan-kicker { margin: 0 0 4px; font-size: .75rem; font-weight: 700; letter-spacing: .14em; text-transform: uppercase; color: var(--muted); }
+.slogan-card h2 { margin: 0 0 14px; font-size: 1.35rem; }
+.slogan-full { margin: 0; font-size: 1.15rem; font-style: italic; line-height: 1.6; color: var(--accent); white-space: pre-line; }
+html.hc .fam-name { color: #fff; } html.hc .slogan, html.hc .slogan-full { color: #ffd400; } html.hc .slogan-card { background: #000; color: #fff; border: 2px solid #fff; }

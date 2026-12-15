@@ -61,6 +61,9 @@ const manages = id => !!id && (S.myPersonId === id || S.helps.includes(id));
 // The family's name for trusted knowledge keepers. Default "Onkungulu Yezimo"; the admin can rename it in Admin → Settings.
 const ELDER_DEFAULT = 'Onkungulu Yezimo';
 let ELDER = ELDER_DEFAULT;
+// Family name and slogan (Admin → Settings). The full slogan is shown in a pop-up from the short one.
+const FAMILY_DEFAULT = 'Aatundu ya Natsheya', SLOGAN_DEFAULT = 'Twa tunduwala notshetu';
+const BRAND = { family: FAMILY_DEFAULT, short: SLOGAN_DEFAULT, full: '' };
 const isEditor = () => S.isAdmin || S.isElder;        // admin or approved Onkungulu Yezimo
 const canAddChild = id => isEditor() || manages(id);
 const canEdit = id => isEditor() || manages(id) || manages(P(id)?.parentId);
@@ -1076,6 +1079,15 @@ function renderAdmin() {
         <div class="field"><label for="set-elder">Name of the family-knowledge keeper role</label>
           <input id="set-elder" name="elderTitle" maxlength="40" required value="${esc(ELDER)}">
           <p class="help">Trusted relatives with this role can add and edit details for the whole family. The default is “${ELDER_DEFAULT}”. The new name shows everywhere in the app straight away.</p></div>
+        <div class="field"><label for="set-family">Full family name</label>
+          <input id="set-family" name="familyName" maxlength="60" required value="${esc(BRAND.family)}">
+          <p class="help">Shown at the top of the Overview. The default is “${FAMILY_DEFAULT}”.</p></div>
+        <div class="field"><label for="set-short">Slogan (short version)</label>
+          <input id="set-short" name="sloganShort" maxlength="80" required value="${esc(BRAND.short)}">
+          <p class="help">Shown under the family name. Tapping or pointing at it opens the full version.</p></div>
+        <div class="field"><label for="set-full">Slogan (full version)</label>
+          <textarea id="set-full" name="sloganFull" rows="5" maxlength="1500" placeholder="${esc(BRAND.short)}">${esc(BRAND.full)}</textarea>
+          <p class="help">The whole slogan, praise or story of the family. Leave empty to show the short version.</p></div>
         <div class="row"><button class="btn primary small" type="submit">Save</button>
           <button class="btn ghost small" type="button" data-resettitle="1">Use “${ELDER_DEFAULT}”</button></div>
       </form>`;
@@ -1099,6 +1111,7 @@ $('#admin-body').addEventListener('click', async e => {
   try {
     if (d.tab) { S.adminTab = d.tab; renderAdmin(); return; }
     if (d.resettitle) { $('#set-elder').value = ELDER_DEFAULT; return; }
+    if (t.type === 'submit') return;
     if (d.view) { if (S.persons.has(d.view)) reveal(d.view); return; }
     if (d.actof) { showAccountActivity(d.actof); return; }
     t.disabled = true;
@@ -2067,18 +2080,52 @@ $('#admin-body').addEventListener('submit', async e => {
   if (e.target.id !== 'settings-form') return;
   e.preventDefault();
   const v = clean($('#set-elder').value).slice(0, 40);
-  if (!v) { toast('Please type a name for the role', true); return; }
+  const family = clean($('#set-family').value).slice(0, 60), short = clean($('#set-short').value).slice(0, 80);
+  const full = String($('#set-full').value || '').trim().slice(0, 1500);
+  if (!v || !family || !short) { toast('Please fill in the role name, the family name and the short slogan', true); return; }
   try {
-    const before = ELDER;
-    await setDoc(doc(db, 'settings', 'app'), { elderTitle: v, updatedAt: serverTimestamp(), updatedBy: S.email }, { merge: true });
-    toast('Settings saved'); if (v !== before) logAct('settings.save', '', `Role renamed from “${before}” to “${v}”`);
+    const before = ELDER, changes = [];
+    await setDoc(doc(db, 'settings', 'app'), { elderTitle: v, familyName: family, sloganShort: short, sloganFull: full, updatedAt: serverTimestamp(), updatedBy: S.email }, { merge: true });
+    if (v !== before) changes.push(`role renamed from “${before}” to “${v}”`);
+    if (family !== BRAND.family) changes.push(`family name set to “${family}”`);
+    if (short !== BRAND.short || full !== BRAND.full) changes.push('slogan updated');
+    toast('Settings saved'); if (changes.length) logAct('settings.save', '', changes.join('; ').replace(/^./, c => c.toUpperCase()));
   } catch (err) { toast(friendlyError(err), true); }
 });
 onSnapshot(doc(db, 'settings', 'app'), s => {
-  const t = (s.exists() && clean(s.data().elderTitle || '')) || ELDER_DEFAULT;
+  const d = s.exists() ? s.data() : {};
+  Object.assign(BRAND, { family: clean(d.familyName) || FAMILY_DEFAULT, short: clean(d.sloganShort) || SLOGAN_DEFAULT, full: String(d.sloganFull || '').trim() });
+  renderBrand();
+  const t = clean(d.elderTitle) || ELDER_DEFAULT;
   if (t === ELDER) return;
   ELDER = t; renderAccount(); refreshPanel(); rerenderData(); rerenderViews();
 }, () => {});
+
+/* ================= family name & slogan ================= */
+function renderBrand() {
+  $('#fam-name').textContent = BRAND.family;
+  $('#slogan-btn span').textContent = BRAND.short;
+  $('#slogan-full').textContent = BRAND.full || BRAND.short;
+  $('#slogan-name').textContent = BRAND.family;
+}
+(() => {
+  const btn = $('#slogan-btn'), pop = $('#slogan-modal');
+  let pinned = false, hideT, showT;
+  const open = pin => { clearTimeout(hideT); pinned = pinned || pin; pop.hidden = false; btn.setAttribute('aria-expanded', 'true'); requestAnimationFrame(() => pop.classList.add('show')); if (pin) $('#slogan-close').focus(); };
+  const close = () => { pinned = false; pop.classList.remove('show'); btn.setAttribute('aria-expanded', 'false'); hideT = setTimeout(() => { pop.hidden = true; }, 180); };
+  const canHover = matchMedia('(hover: hover)').matches;
+  btn.addEventListener('click', () => (pinned ? close() : open(true)));
+  if (canHover) {
+    btn.addEventListener('mouseenter', () => { clearTimeout(hideT); showT = setTimeout(() => open(false), 250); });
+    btn.addEventListener('mouseleave', () => { clearTimeout(showT); if (!pinned) hideT = setTimeout(close, 300); });
+    pop.addEventListener('mouseenter', () => clearTimeout(hideT));
+    pop.addEventListener('mouseleave', () => { if (!pinned) hideT = setTimeout(close, 300); });
+  }
+  $('#slogan-close').addEventListener('click', () => { close(); btn.focus(); });
+  pop.addEventListener('click', e => { if (e.target === pop) close(); });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape' && !pop.hidden) { close(); btn.focus(); } });
+  renderBrand();
+})();
 onSnapshot(collection(db, 'persons'), snap => {
   S.persons.clear(); S.kids.clear();
   snap.forEach(d => S.persons.set(d.id, { id: d.id, ...d.data() }));

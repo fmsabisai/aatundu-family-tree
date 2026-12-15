@@ -96,6 +96,18 @@
 
   <main id="main">
     <section id="view-tree" class="view" aria-label="Overview">
+      <header class="family-hero">
+        <p class="fam-name" id="fam-name">Aatundu ya Natsheya</p>
+        <button class="slogan" id="slogan-btn" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="slogan-modal" title="Read the full slogan">“<span>Twa tunduwala notshetu</span>”</button>
+      </header>
+      <div class="slogan-modal" id="slogan-modal" role="dialog" aria-labelledby="slogan-name" hidden>
+        <div class="slogan-card">
+          <button class="z-btn slogan-x" id="slogan-close" type="button" aria-label="Close"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>
+          <p class="slogan-kicker">Family slogan</p>
+          <h2 id="slogan-name">Aatundu ya Natsheya</h2>
+          <p class="slogan-full" id="slogan-full">Twa tunduwala notshetu</p>
+        </div>
+      </div>
       <div id="onboard-banner" class="banner" hidden></div>
       <section class="block" aria-labelledby="dash-h">
         <div class="sec-head"><div><h1 id="dash-h">Family at a glance</h1><p class="muted" id="dash-note"></p></div><button class="btn small" id="share-glance" hidden><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>Share as picture</button></div>

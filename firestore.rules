@@ -61,7 +61,10 @@ service cloud.firestore {
     match /settings/{sid} {
       allow read: if true;
       allow write: if isAdmin() && sid == 'app' && str(request.resource.data.elderTitle, 40)
-                   && request.resource.data.elderTitle.size() > 0;
+                   && request.resource.data.elderTitle.size() > 0
+                   && (!('familyName' in request.resource.data) || str(request.resource.data.familyName, 60))
+                   && (!('sloganShort' in request.resource.data) || str(request.resource.data.sloganShort, 80))
+                   && (!('sloganFull' in request.resource.data) || str(request.resource.data.sloganFull, 1500));
     }
 
     match /admins/{e} {

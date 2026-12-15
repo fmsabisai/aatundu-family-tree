@@ -411,8 +411,8 @@ admin = head('For the admin and Onkungulu Yezimo', 'Keeping the family informati
 <li><strong>Family news</strong>: births, marriages, deaths and corrections shared by relatives. Make the change in the tree, then <span class="ui">Mark done</span>.</li>
 <li><strong>Onkungulu Yezimo</strong>: recommendations from relatives, with how many people recommended each person and why. <span class="ui">Approve</span> (the person must be verified first) or <span class="ui">Decline</span>. Current Onkungulu Yezimo are listed with <span class="ui">Remove role</span>.</li>
 <li><strong>Members</strong>: everyone verified, who they help, and <span class="ui">Remove access</span>.</li>
-<li><strong>Settings</strong>: the name of the family-knowledge keeper role. It is “Onkungulu Yezimo” by default; type another name and tap <span class="ui">Save</span>, and the new name shows everywhere in the app straight away. <span class="ui">Use “Onkungulu Yezimo”</span> puts the default back.</li></ul>
-{fig('admin-settings.png', 'Admin → Settings: renaming the Onkungulu Yezimo role')}
+<li><strong>Settings</strong>: the name of the family-knowledge keeper role. It is “Onkungulu Yezimo” by default; type another name and tap <span class="ui">Save</span>, and the new name shows everywhere in the app straight away. <span class="ui">Use “Onkungulu Yezimo”</span> puts the default back. Here the admin also sets the <strong>full family name</strong> (Aatundu ya Natsheya), the <strong>short slogan</strong> shown under it (“Twa tunduwala notshetu”) and the <strong>full slogan</strong>, which opens when someone taps or points at the short one.</li></ul>
+{fig('admin-settings.png', 'Admin → Settings: the role name, the family name and the slogan')}
 <p>On any person’s card the admin can also <span class="ui">Link Google account</span>, <span class="ui">Make Onkungulu Yezimo</span> directly, and <span class="ui">Delete</span>.</p>
 <div class="box pink"><strong>Checking identity</strong>For requests without Google there is no e-mail address, so confirm by phone or in person (“did you just request access?”) before verifying.</div>
 </div><div>
