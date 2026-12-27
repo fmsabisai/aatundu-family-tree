@@ -11,6 +11,7 @@ The Aatundu family tree and family network: the zebra family. Every relative is 
 | What | File |
 |---|---|
 | 📱 **Android app (APK)** | [aatundu-family-tree.apk](https://fmsabisai.github.io/aatundu-family-tree/downloads/aatundu-family-tree.apk) |
+| 🎬 **Video adverts for WhatsApp** (3 films) | [Watch and download](https://fmsabisai.github.io/aatundu-family-tree/guide/videos.html) |
 | Quick start (PDF) | [01-Quick-Start.pdf](docs/guide/01-Quick-Start.pdf) |
 | Complete user guide (PDF) | [02-Complete-User-Guide.pdf](docs/guide/02-Complete-User-Guide.pdf) |
 | Sign in without Google (PDF) | [03-Sign-in-without-Google.pdf](docs/guide/03-Sign-in-without-Google.pdf) |
